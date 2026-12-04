@@ -299,3 +299,32 @@ def test_fit_copula_needs_redshifts(catalog, bands, feature_config):
     model = _make_model(feature_config["n_bins"])
     with pytest.raises(ValueError, match="reference redshifts"):
         fit_copula(model, catalog.drop(columns="redshift"), bands, "i", feature_config)
+
+
+def test_copula_works_without_the_clustering_extension():
+    """Without TreeCorr, znn imports and the copula works; the clustering term asks for the extension."""
+    import subprocess
+    import sys
+
+    code = """
+import sys
+sys.modules["treecorr"] = None  # as if TreeCorr were not installed
+import numpy as np
+import pytest
+from znn import copula as C
+assert C._cl is None
+rng = np.random.default_rng(0)
+xi = np.maximum(rng.standard_normal((300, 8)), 0.0)
+mu, scale = np.full(300, 0.5), np.full(300, 0.05)
+z = np.expm1(mu + scale * rng.standard_normal(300))
+cop = C._fit_copula(xi, mu, scale, 5.0, z)
+assert cop["clustering"] is None
+C._sample(cop, xi, mu, scale, 5.0, 2, rng)
+with pytest.raises(ImportError, match="clustering"):
+    C._fit_copula(xi, mu, scale, 5.0, z, ra=np.zeros(300), dec=np.zeros(300), clustering=True)
+with pytest.raises(ImportError, match="clustering"):
+    C._sample(dict(cop, clustering=dict(rho=0.1, sigma_theta=60.0, sigma_dz=0.01, n_features=8)), xi, mu, scale,
+              5.0, 2, rng, ra=np.zeros(300), dec=np.zeros(300))
+"""
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr[-2000:]
