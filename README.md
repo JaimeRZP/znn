@@ -3,6 +3,7 @@
 [![Tests](https://github.com/JaimeRZP/znn/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/JaimeRZP/znn/actions/workflows/tests.yml)
 ![Lines of code](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2FJaimeRZP%2Fznn%2Fbadges%2Floc.json)
 
+/ziː ɛn ɛn/
 
 ZNN is a machine learning photometric redshift estimator. ZNN constructs as coarse approximation to the SED of source based on the observed photometric filters magnitudes. This representation of the data allows us to establish physical relationships between the observed filters' magnitudes, as probing different wavelength bands of a continuos physical process. Moreover, it allows us to consistently combine information from overlapping photometric filters as well as from different surveys. ZNN leverages this continuous representation of the photometry to learn its relationship to redshift using a convolutional neural network. This approach is effectively a data-driven template fitting methodology, where the templates are the learnt filters of the network. To estimate the uncertainty in its redshift estimates, ZNN uses second network that learns the residual of the first.
 
