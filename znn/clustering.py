@@ -19,10 +19,11 @@ slices (offset n gives Delta ~ n x slice width) in bins of theta, is fitted by t
 slice offset (the integral constraint of the centring, and any correlation that does not depend on theta). The
 widths are found on a grid, the amplitude (>= 0) and constants by bounded least squares at each grid point.
 
-An optional extension: it needs TreeCorr (``pip install "znn[clustering]"``; numexpr, if installed, speeds up the
-sampling). znn.copula loads it only if TreeCorr is installed, and the rest of znn works without it.
+An optional extension: it needs TreeCorr and numexpr (``pip install "znn[clustering]"``). znn.copula loads it only
+if TreeCorr is installed, and the rest of znn works without it.
 """
 
+import numexpr
 import numpy as np
 import treecorr
 from scipy.optimize import lsq_linear
@@ -80,11 +81,7 @@ def spatial_field(clustering, vec, mu, features):
 
 
 def _cos_sum(phase):
-    """sum over the last axis of cos(phase): with numexpr (multithreaded) if it is installed."""
-    try:
-        import numexpr
-    except ImportError:
-        return np.cos(phase).sum(axis=1, dtype=np.float64)
+    """sum over the last axis of cos(phase), the cosines with numexpr (multithreaded)."""
     return numexpr.evaluate("cos(phase)").sum(axis=1, dtype=np.float64)
 
 
