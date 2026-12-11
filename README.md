@@ -51,3 +51,6 @@ model, features = znn.load_model_file("model.pkl")
 pz = znn.predict(model, test, **features)
 ```
 
+With `nu=None` (`znn.train_model(..., nu=None)`), G also learns the Student-t's degrees of freedom, per object, between
+about 2 and `NU_MAX` = 10: the cap keeps the tails heavier than a Gaussian's, which fail under domain shift.
+

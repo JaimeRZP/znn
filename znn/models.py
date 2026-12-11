@@ -30,6 +30,10 @@ __all__ = [
 PRETRAINED_DIR = os.path.join(os.path.dirname(__file__), "pretrained")
 DEFAULT_PRETRAINING = "popcosmos"
 DEFAULT_NU = 5.0  # degrees of freedom of the Student-t
+# With nu=None, G learns nu per object, as tau = 1 / nu between 1 / NU_MAX and TAU_MAX (nu ~ 2). The cap keeps tails
+# heavier than a Gaussian's: without it G gives bright objects Gaussian tails, which fail under domain shift
+NU_MAX = 10.0
+TAU_MAX = 0.49
 
 
 def _squeeze_excite(x, ratio=4):
@@ -165,6 +169,17 @@ def _student_t_nll(nu):
     return loss
 
 
+def _student_t_nll_learned_nu(y, out):
+    """Keras loss: the Student-t negative log-likelihood of residuals y, with nu's normalisation (but no constants), for
+    out the log squared scale and tau = 1 / nu of each object."""
+    log_scale2, nu = out[:, 0], 1.0 / out[:, 1]
+    y = tf.cast(tf.reshape(y, [-1]), out.dtype)
+    return tf.reduce_mean(
+        tf.math.lgamma(0.5 * nu) - tf.math.lgamma(0.5 * (nu + 1)) + 0.5 * tf.math.log(nu)
+        + 0.5 * log_scale2 + 0.5 * (nu + 1) * tf.math.log1p(tf.square(y) * tf.exp(-log_scale2) / nu)
+    )
+
+
 def train_scale_model(build_model_func, X, Y, mean_model, nu=DEFAULT_NU, EPOCHS=100, BATCH_SIZE=256, R=None):
     """
     Train G, the network predicting the spread of F's residuals, with F (mean_model) fixed: G learns the log squared
@@ -175,6 +190,7 @@ def train_scale_model(build_model_func, X, Y, mean_model, nu=DEFAULT_NU, EPOCHS=
     G is trained in the standardised log(1 + z) of F; a fixed offset appended to the trained network puts its output
     in log(1 + z). R: F's residuals, in its training units (log(1 + z) / its ToRedshift std); by default those of
     mean_model on X.
+    With nu=None, G has a second output, tau = 1 / nu per object, learnt with the scale.
     """
     to_z = mean_model.layers[-1]
     if R is None:
@@ -182,7 +198,14 @@ def train_scale_model(build_model_func, X, Y, mean_model, nu=DEFAULT_NU, EPOCHS=
         R = (np.log1p(Y) - to_z.mean) / to_z.std - T_pred
 
     model = build_model_func(input_shape=X.shape[1:])
-    model.compile(optimizer=tf.keras.optimizers.Adam(1e-3), loss=_student_t_nll(nu))
+    if nu is not None:
+        loss, offset = _student_t_nll(nu), float(np.log(to_z.std**2))
+    else:  # a second head, on the features the first reads: tau, between 1 / NU_MAX and TAU_MAX
+        tau = layers.Dense(1, activation="sigmoid")(model.layers[-2].output)
+        tau = layers.Rescaling(TAU_MAX - 1 / NU_MAX, offset=1 / NU_MAX)(tau)
+        model = models.Model(model.inputs[0], layers.Concatenate()([model.outputs[0], tau]))
+        loss, offset = _student_t_nll_learned_nu, [float(np.log(to_z.std**2)), 0.0]
+    model.compile(optimizer=tf.keras.optimizers.Adam(1e-3), loss=loss)
     history = model.fit(
         X,
         R,
@@ -192,8 +215,7 @@ def train_scale_model(build_model_func, X, Y, mean_model, nu=DEFAULT_NU, EPOCHS=
         verbose=2,
     )
     # a new (uncompiled) model, so its architecture (save_model_file) does not refer to the custom loss
-    offset = layers.Rescaling(1.0, offset=float(np.log(to_z.std**2)))
-    return models.Model(model.inputs[0], offset(model.outputs[0])), history
+    return models.Model(model.inputs[0], layers.Rescaling(1.0, offset=offset)(model.outputs[0])), history
 
 
 def _train_model(
@@ -229,7 +251,7 @@ def _train_model(
     )
     inputs = F_halves[0].inputs[0]
     mean_model = models.Model(inputs, layers.Average()([F(inputs) for F in F_halves]))
-    return (mean_model, scale_model, float(nu)), (tuple(mean_histories), scale_history)
+    return (mean_model, scale_model, None if nu is None else float(nu)), (tuple(mean_histories), scale_history)
 
 
 def train_model(
@@ -254,7 +276,7 @@ def train_model(
     df: the training catalogue (see znn.io.read_catalog).
     bands, ref_band, config, filter_curves: feature settings, as for catalog_to_XY.
     Y: reference redshifts, in the order of df; by default its "redshift" column.
-    nu: degrees of freedom of the Student-t G learns.
+    nu: degrees of freedom of the Student-t G learns, or None: G learns them per object too, from ~2 to NU_MAX.
     pretraining: what F starts from: "popcosmos" (default, shipped with znn; needs the default feature config), the
         path of a .keras file, a trained model (its F), or None (from scratch). G always starts from scratch.
 
@@ -266,11 +288,13 @@ def train_model(
 
 
 def _location_scale(model, X, min_scale=1e-3):
-    """Per-object p(z) parameters of features X: F's prediction mu and G's scale (floored at min_scale), in log(1 + z)."""
-    mean_model, scale_model, _ = model
+    """Per-object p(z) parameters of features X: F's prediction mu and G's scale (floored at min_scale), in log(1 + z),
+    and nu: the model's, or per object from G's second output."""
+    mean_model, scale_model, nu = model
     mu = np.log1p(mean_model.predict(X, batch_size=4096, verbose=0).ravel())
-    scale = np.maximum(np.exp(0.5 * scale_model.predict(X, batch_size=4096, verbose=0).ravel()), min_scale)
-    return mu.astype(np.float64), scale.astype(np.float64)
+    out = scale_model.predict(X, batch_size=4096, verbose=0).astype(np.float64).reshape(len(mu), -1)
+    scale = np.maximum(np.exp(0.5 * out[:, 0]), min_scale)
+    return mu.astype(np.float64), scale, 1.0 / out[:, 1] if nu is None else nu
 
 
 def latent(model, X):
@@ -288,8 +312,7 @@ def _predict(model, X, ids=None, zmax=DEFAULT_ZMAX, min_scale=1e-3):
     p(z) of features X with a trained model (F, G, nu): a Student-t in log(1 + z) with F's prediction as location,
     G's scale (floored at min_scale) and nu degrees of freedom, truncated to z in [0, zmax] (see package_pdfs).
     """
-    mu, scale = _location_scale(model, X, min_scale)
-    return package_pdfs(mu, scale, model[2], ids=ids, zmax=zmax)
+    return package_pdfs(*_location_scale(model, X, min_scale), ids=ids, zmax=zmax)
 
 
 def predict(
@@ -328,7 +351,7 @@ def save_model_file(path, model, bands, ref_band, config):
     payload = {
         "mean": {"architecture": mean_model.to_json(), "weights": mean_model.get_weights()},
         "scale": {"architecture": scale_model.to_json(), "weights": scale_model.get_weights()},
-        "nu": float(nu),
+        "nu": None if nu is None else float(nu),
         "features": {
             "bands": bands,
             "ref_band": ref_band,

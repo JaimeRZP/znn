@@ -47,16 +47,16 @@ def pz_ppf(q, mu, scale, nu, zmax=DEFAULT_ZMAX):
     middle of the range and in the CDF for those above: for an object far below (above) the range, [0, zmax] is in
     its upper (lower) tail, where the survival function (CDF) is small and stays resolved in float64.
     """
-    q, mu, scale = np.broadcast_arrays(*(np.asarray(a, dtype=float) for a in (q, mu, scale)))
+    q, mu, scale, nu = np.broadcast_arrays(*(np.asarray(a, dtype=float) for a in (q, mu, scale, nu)))
     y_lo, y_hi = 0.0, np.log1p(zmax)
     lower = mu < 0.5 * (y_lo + y_hi)
     y = np.empty(q.shape)
-    m, s, p = mu[lower], scale[lower], q[lower]
-    s_lo, s_hi = stats.t.sf(y_lo, nu, m, s), stats.t.sf(y_hi, nu, m, s)
-    y[lower] = stats.t.isf(s_lo - p * (s_lo - s_hi), nu, m, s)
-    m, s, p = mu[~lower], scale[~lower], q[~lower]
-    c_lo, c_hi = stats.t.cdf(y_lo, nu, m, s), stats.t.cdf(y_hi, nu, m, s)
-    y[~lower] = stats.t.ppf(c_lo + p * (c_hi - c_lo), nu, m, s)
+    m, s, p, n = mu[lower], scale[lower], q[lower], nu[lower]
+    s_lo, s_hi = stats.t.sf(y_lo, n, m, s), stats.t.sf(y_hi, n, m, s)
+    y[lower] = stats.t.isf(s_lo - p * (s_lo - s_hi), n, m, s)
+    m, s, p, n = mu[~lower], scale[~lower], q[~lower], nu[~lower]
+    c_lo, c_hi = stats.t.cdf(y_lo, n, m, s), stats.t.cdf(y_hi, n, m, s)
+    y[~lower] = stats.t.ppf(c_lo + p * (c_hi - c_lo), n, m, s)
     return np.clip(np.expm1(y), 0.0, zmax)
 
 
@@ -66,23 +66,24 @@ def pz_cdf(z, mu, scale, nu, zmax=DEFAULT_ZMAX):
     mu, scale scale and nu degrees of freedom, truncated to z in [0, zmax]. z, mu and scale broadcast; z outside
     [0, zmax] gives 0 or 1. Computed from the survival function or the CDF as in pz_ppf.
     """
-    z, mu, scale = np.broadcast_arrays(*(np.asarray(a, dtype=float) for a in (z, mu, scale)))
+    z, mu, scale, nu = np.broadcast_arrays(*(np.asarray(a, dtype=float) for a in (z, mu, scale, nu)))
     y = np.log1p(np.clip(z, 0.0, zmax))
     y_lo, y_hi = 0.0, np.log1p(zmax)
     lower = mu < 0.5 * (y_lo + y_hi)
     out = np.empty(z.shape)
-    m, s = mu[lower], scale[lower]
-    s_lo, s_hi = stats.t.sf(y_lo, nu, m, s), stats.t.sf(y_hi, nu, m, s)
-    out[lower] = (s_lo - stats.t.sf(y[lower], nu, m, s)) / (s_lo - s_hi)
-    m, s = mu[~lower], scale[~lower]
-    c_lo, c_hi = stats.t.cdf(y_lo, nu, m, s), stats.t.cdf(y_hi, nu, m, s)
-    out[~lower] = (stats.t.cdf(y[~lower], nu, m, s) - c_lo) / (c_hi - c_lo)
+    m, s, n = mu[lower], scale[lower], nu[lower]
+    s_lo, s_hi = stats.t.sf(y_lo, n, m, s), stats.t.sf(y_hi, n, m, s)
+    out[lower] = (s_lo - stats.t.sf(y[lower], n, m, s)) / (s_lo - s_hi)
+    m, s, n = mu[~lower], scale[~lower], nu[~lower]
+    c_lo, c_hi = stats.t.cdf(y_lo, n, m, s), stats.t.cdf(y_hi, n, m, s)
+    out[~lower] = (stats.t.cdf(y[~lower], n, m, s) - c_lo) / (c_hi - c_lo)
     return np.clip(out, 0.0, 1.0)
 
 
 def _ppf(q, mu, scale, nu, zmax):
-    """Quantiles in z, of shape (len(mu), len(q)): pz_ppf at the levels q for every object."""
-    return pz_ppf(np.asarray(q)[None, :], np.asarray(mu)[:, None], np.asarray(scale)[:, None], nu, zmax)
+    """Quantiles in z, of shape (len(mu), len(q)): pz_ppf at the levels q for every object (nu: one, or per object)."""
+    mu, scale, nu = (np.asarray(a)[..., None] for a in (mu, scale, nu))
+    return pz_ppf(np.asarray(q)[None, :], mu, scale, nu, zmax)
 
 
 def _mode(mu, scale, nu, zmax):
@@ -98,7 +99,7 @@ def _mean_std(mu, scale, nu, zmax):
     """Mean and standard deviation in z of the truncated p(z), integrating its quantile function."""
     mean, std = np.empty(mu.size), np.empty(mu.size)
     for i in range(0, mu.size, _CHUNK):
-        z = _ppf(_MOMENT_QUANTS, mu[i : i + _CHUNK], scale[i : i + _CHUNK], nu, zmax)
+        z = _ppf(_MOMENT_QUANTS, mu[i : i + _CHUNK], scale[i : i + _CHUNK], nu[i : i + _CHUNK], zmax)
         m1 = np.trapezoid(z, _MOMENT_QUANTS, axis=1)
         m2 = np.trapezoid(z**2, _MOMENT_QUANTS, axis=1)
         mean[i : i + _CHUNK], std[i : i + _CHUNK] = m1, np.sqrt(np.maximum(m2 - m1**2, 0.0))
@@ -118,6 +119,7 @@ def package_pdfs(mu, scale, nu, ids=None, zmax=DEFAULT_ZMAX, quants=DEFAULT_QUAN
     """
     mu = np.asarray(mu, dtype=float).ravel()
     scale = np.asarray(scale, dtype=float).ravel()
+    nu = np.broadcast_to(np.asarray(nu, dtype=float), mu.shape)  # one for all objects, or one per object
     ids = np.arange(len(mu)) if ids is None else np.asarray(ids)
     zmode = _mode(mu, scale, nu, zmax)
     mean, std = _mean_std(mu, scale, nu, zmax)
@@ -133,7 +135,7 @@ def package_pdfs(mu, scale, nu, ids=None, zmax=DEFAULT_ZMAX, quants=DEFAULT_QUAN
     quants = np.asarray(quants, dtype=float)
     xvals = np.empty((mu.size, quants.size), dtype=np.float32)
     for i in range(0, mu.size, _CHUNK):
-        xvals[i : i + _CHUNK] = _ppf(quants, mu[i : i + _CHUNK], scale[i : i + _CHUNK], nu, zmax)
+        xvals[i : i + _CHUNK] = _ppf(quants, mu[i : i + _CHUNK], scale[i : i + _CHUNK], nu[i : i + _CHUNK], zmax)
     for j in range(1, quants.size):  # strictly increasing after the float32 rounding
         xvals[:, j] = np.maximum(xvals[:, j], xvals[:, j - 1] + _MIN_STEP)
     # mean density between consecutive grid points, from the rounded grid, so that the running sum of step x value

@@ -81,7 +81,7 @@ def _sample_g(w, a, eps, rho, spatial=None, rho_spatial=0.0):
 
 def _redshifts_from_g(g, mu, scale, nu, zmax=DEFAULT_ZMAX):
     """z_j = CDF_j^-1(Phi(g_j)) (Eq. copula), for g of shape (N, n_draws) and p(z) parameters mu, scale (N,)."""
-    return pz_ppf(stats.norm.cdf(g), mu[:, None], scale[:, None], nu, zmax)
+    return pz_ppf(stats.norm.cdf(g), mu[:, None], scale[:, None], np.asarray(nu)[..., None], zmax)
 
 
 def _pit_scores(z_ref, mu, scale, nu, zmax=DEFAULT_ZMAX):
@@ -146,11 +146,12 @@ def _fit_copula(xi, mu, scale, nu, z_ref, outlier=4.0, bins=DEFAULT_NZ_BINS, zma
     """fit_copula on arrays: training latents xi, p(z) parameters mu, scale, nu and reference redshifts z_ref."""
     xi = np.asarray(xi, dtype=np.float64)
     mu, scale, bins = np.asarray(mu), np.asarray(scale), np.asarray(bins, dtype=np.float64)
+    nu = np.broadcast_to(nu, mu.shape)  # one for all objects, or one per object
     copula = _pca_basis(xi)
     u = _pit_scores(z_ref, mu, scale, nu, zmax)
     keep = np.isfinite(z_ref) & np.isfinite(u) & (np.abs(u) < outlier)
     pit_std = float(np.std(u[keep]))
-    q = _nz_bin_index(_mode(mu[keep], scale[keep], nu, zmax), bins)
+    q = _nz_bin_index(_mode(mu[keep], scale[keep], nu[keep], zmax), bins)
     n_bins = len(bins) - 1
     u_q, M_q = _bin_pit_means(u[keep] / pit_std, q, n_bins)
     wbar_q = _bin_mean_directions(_pca_projection(copula, xi[keep]), q, n_bins)
@@ -190,9 +191,9 @@ def fit_copula(model, df, bands, ref_band, config=DEFAULT_FEATURE_CONFIG, filter
     if z_ref is None:
         raise ValueError("fit_copula needs reference redshifts: a 'redshift' column in df, or Y")
     z_ref = np.asarray(z_ref, dtype=np.float64)
-    mu, scale = _location_scale(model, X)
+    mu, scale, nu = _location_scale(model, X)
     ra, dec = (df[positions[0]].to_numpy(), df[positions[1]].to_numpy()) if clustering else (None, None)
-    return _fit_copula(latent(model, X), mu, scale, model[2], z_ref, outlier, bins, zmax, ra, dec, clustering,
+    return _fit_copula(latent(model, X), mu, scale, nu, z_ref, outlier, bins, zmax, ra, dec, clustering,
                        clustering_kwargs)
 
 
@@ -201,6 +202,7 @@ def _sample(copula, xi, mu, scale, nu, n_draws, rng, rho=None, chunk=50_000, zma
     """sample_redshifts on arrays: (n_draws, N) draws, float32."""
     rho = copula["rho"] if rho is None else float(rho)
     n = len(mu)
+    nu = np.broadcast_to(nu, (n,))  # one for all objects, or one per object
     a = rng.standard_normal((int(np.sum(copula["active"])), n_draws))  # common to all objects
     spatial = copula.get("clustering") if clustering else None
     if spatial is not None:
@@ -219,7 +221,7 @@ def _sample(copula, xi, mu, scale, nu, n_draws, rng, rho=None, chunk=50_000, zma
         else:
             field = cl.spatial_field(spatial, vec[sl], mu[sl], features)
             g = _sample_g(_pca_projection(copula, xi[sl]), a, eps, rho, field, float(spatial["rho"]))
-        out[:, sl] = _redshifts_from_g(g, mu[sl], scale[sl], nu, zmax).T
+        out[:, sl] = _redshifts_from_g(g, mu[sl], scale[sl], nu[sl], zmax).T
     return out
 
 
@@ -257,8 +259,8 @@ def sample_redshifts(
     """
     rng = np.random.default_rng(rng)
     X, _ = catalog_to_XY(df, bands, ref_band, config, filter_curves=filter_curves)
-    mu, scale = _location_scale(model, X)
+    mu, scale, nu = _location_scale(model, X)
     ra = dec = None
     if clustering and copula.get("clustering") is not None:
         ra, dec = df[positions[0]].to_numpy(), df[positions[1]].to_numpy()
-    return _sample(copula, latent(model, X), mu, scale, model[2], n_draws, rng, rho, chunk, zmax, ra, dec, clustering)
+    return _sample(copula, latent(model, X), mu, scale, nu, n_draws, rng, rho, chunk, zmax, ra, dec, clustering)
