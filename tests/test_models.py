@@ -45,7 +45,6 @@ def test_parameter_count_independent_of_n_bins():
     assert build_model((8, 3)).count_params() == build_model((32, 3)).count_params() == 273169
 
 
-@pytest.mark.xfail(strict=True, reason="the pop-cosmos pre-training predates the magnitude input (#36): retrain it")
 def test_pretrained_matches_default_feature_config():
     F = znn.load_pretrained()
     assert F.input_shape == [(None, DEFAULT_FEATURE_CONFIG["n_bins"], 3), (None, 1)]
