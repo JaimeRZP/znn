@@ -88,9 +88,11 @@ def _ppf(q, mu, scale, nu, zmax):
 def _mode(mu, scale, nu, zmax):
     """
     Mode in z of the Student-t in log(1 + z): p(z) = t(y) / (1 + z) peaks where d/dy [log t(y) - y] = 0, i.e. at
-    y = mu + d with d^2 + (nu + 1) d + nu scale^2 = 0 (the root near 0), clipped to [0, zmax].
+    y = mu + d with d^2 + (nu + 1) d + nu scale^2 = 0 (the root near 0), clipped to [0, zmax]. For
+    scale^2 > (nu + 1)^2 / (4 nu) there is no root: p(z) falls everywhere and peaks at z = 0.
     """
-    d = 0.5 * (np.sqrt((nu + 1) ** 2 - 4 * nu * scale**2) - (nu + 1))
+    disc = (nu + 1) ** 2 - 4 * nu * scale**2
+    d = np.where(disc >= 0, 0.5 * (np.sqrt(np.maximum(disc, 0.0)) - (nu + 1)), -np.inf)
     return np.clip(np.expm1(mu + d), 0.0, zmax)
 
 
