@@ -2,7 +2,7 @@ import numpy as np
 from scipy import stats
 from scipy.optimize import minimize_scalar
 
-from .data import DEFAULT_FEATURE_CONFIG, catalog_to_XY
+from .data import DEFAULT_FEATURE_CONFIG, catalog_to_inputs
 from .models import _location_scale, latent
 from .qp_output import DEFAULT_ZMAX, _mode, pz_cdf, pz_ppf
 
@@ -174,7 +174,7 @@ def fit_copula(model, df, bands, ref_band, config=DEFAULT_FEATURE_CONFIG, filter
     Fit the copula of a trained model (F, H, nu) on its training set: the same labelled catalogue (and reference
     redshifts Y) that train_model was given (see the top of the module).
 
-    df: the catalogue (see znn.io.read_catalog); bands, ref_band, config, filter_curves as for catalog_to_XY (the
+    df: the catalogue (see znn.io.read_catalog); bands, ref_band, config, filter_curves as for catalog_to_inputs (the
         model's feature settings; load_model_file returns them as **features).
     Y: reference redshifts, in the order of df; by default its "redshift" column.
     outlier: objects whose PIT normal score exceeds this in absolute value are left out of the fit.
@@ -185,7 +185,7 @@ def fit_copula(model, df, bands, ref_band, config=DEFAULT_FEATURE_CONFIG, filter
 
     Returns the copula as a dict (see the top of the module).
     """
-    X, Y_catalog = catalog_to_XY(df, bands, ref_band, config, filter_curves=filter_curves)
+    X, Y_catalog = catalog_to_inputs(df, bands, ref_band, config, filter_curves=filter_curves)
     z_ref = Y_catalog if Y is None else Y
     if z_ref is None:
         raise ValueError("fit_copula needs reference redshifts: a 'redshift' column in df, or Y")
@@ -256,7 +256,7 @@ def sample_redshifts(
     Returns an array (n_draws, N) of redshifts, float32, in the order of df.
     """
     rng = np.random.default_rng(rng)
-    X, _ = catalog_to_XY(df, bands, ref_band, config, filter_curves=filter_curves)
+    X, _ = catalog_to_inputs(df, bands, ref_band, config, filter_curves=filter_curves)
     mu, scale = _location_scale(model, X)
     ra = dec = None
     if clustering and copula.get("clustering") is not None:

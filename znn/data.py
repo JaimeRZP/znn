@@ -14,6 +14,7 @@ __all__ = [
     "transform_data_to_XY",
     "make_incomplete_nir_data",
     "catalog_to_XY",
+    "catalog_to_inputs",
 ]
 
 # Processing settings for catalog_to_XY; the bands themselves are always supplied by the user.
@@ -27,10 +28,10 @@ DEFAULT_FEATURE_CONFIG = {
     "apply_stretch": False,
     "c": 0.8,
     "k": 20,
-    # channel 3, the object's brightness: the reference band's magnitude as (mag - brightness_ref) / brightness_scale,
-    # the same in every wavelength bin (channel 0 holds colours only, each band minus the reference band)
-    "brightness_ref": 23.0,
-    "brightness_scale": 2.0,
+    # the networks' second input, the object's brightness: the reference band's magnitude, as
+    # (mag - magnitude_ref) / magnitude_scale
+    "magnitude_ref": 23.0,
+    "magnitude_scale": 2.0,
 }
 
 
@@ -238,12 +239,7 @@ def catalog_to_XY(df, bands, ref_band, config=DEFAULT_FEATURE_CONFIG, filter_cur
     ignored. When it is None (or missing, as in older configs) the grid spans the full range of
     the bands' filter curves.
 
-    X has 4 channels: the 3 of transform_data_to_XY (colours, wavelength, coverage) and the
-    brightness, the reference band's magnitude as (mag - config["brightness_ref"]) /
-    config["brightness_scale"] (23 and 2 if missing, as in older configs), repeated in every
-    wavelength bin (0 where the reference magnitude is missing).
-
-    Returns (X, Y): X of shape (n_sources, n_bins, 4), and Y the "redshift" column, or None
+    Returns (X, Y): X of shape (n_sources, n_bins, 3), and Y the "redshift" column, or None
     when df has none (e.g. test catalogues).
     """
     if filter_curves is None:
@@ -274,7 +270,21 @@ def catalog_to_XY(df, bands, ref_band, config=DEFAULT_FEATURE_CONFIG, filter_cur
         k=config["k"],
         missingY=not has_redshift,
     )
-    brightness = (mag_ref - config.get("brightness_ref", 23.0)) / config.get("brightness_scale", 2.0)
-    brightness = np.where(np.isfinite(brightness), brightness, 0.0)  # no reference magnitude: brightness_ref
-    X = np.concatenate([X, np.repeat(brightness[:, None, None], X.shape[1], axis=1)], axis=-1)
     return X, (Y if has_redshift else None)
+
+
+def catalog_to_inputs(df, bands, ref_band, config=DEFAULT_FEATURE_CONFIG, filter_curves=None):
+    """
+    The inputs of the networks for a catalogue: catalog_to_XY's features, which hold colours only (every band
+    relative to ref_band), and the object's brightness, one number per object.
+
+    Returns (inputs, Y): inputs a dict with "sed", catalog_to_XY's X, of shape (n_sources, n_bins, 3), and
+    "magnitude", ref_band's magnitude as (mag - config["magnitude_ref"]) / config["magnitude_scale"] (23 and 2 if
+    missing, as in older configs), of shape (n_sources, 1), 0 where the magnitude is missing; and Y as in
+    catalog_to_XY.
+    """
+    X, Y = catalog_to_XY(df, bands, ref_band, config, filter_curves=filter_curves)
+    mag_ref = catalog_to_mags(df, {ref_band: bands[ref_band]}, config["nondetect_value"])[0]
+    magnitude = (mag_ref - config.get("magnitude_ref", 23.0)) / config.get("magnitude_scale", 2.0)
+    magnitude = np.where(np.isfinite(magnitude), magnitude, 0.0).astype(X.dtype)
+    return {"sed": X, "magnitude": magnitude[:, None]}, Y

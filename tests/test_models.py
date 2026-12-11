@@ -5,18 +5,18 @@ from scipy import stats
 from tensorflow.keras import layers, models
 
 import znn
-from znn.data import DEFAULT_FEATURE_CONFIG, catalog_to_XY
+from znn.data import DEFAULT_FEATURE_CONFIG, catalog_to_inputs
 from znn.models import ToRedshift, _student_t_nll, _widened, build_model, load_model_file, predict, save_model_file
 
 qp = pytest.importorskip("qp")
 
 
-def _make_model(n_bins, mean=0.5, std=0.3, nu=5.0, seed=0, channels=4):
+def _make_model(n_bins, mean=0.5, std=0.3, nu=5.0, seed=0):
     """An untrained (F, G, nu) with the layout train_model returns: F ends in ToRedshift."""
     tf.keras.utils.set_random_seed(seed)
-    base = build_model(input_shape=(n_bins, channels))
-    F = models.Model(base.inputs[0], ToRedshift(mean, std)(base.outputs[0]))
-    G = build_model(input_shape=(n_bins, channels))
+    base = build_model(input_shape=(n_bins, 3))
+    F = models.Model(base.inputs, ToRedshift(mean, std)(base.outputs[0]))
+    G = build_model(input_shape=(n_bins, 3))
     return F, G, nu
 
 
@@ -25,10 +25,14 @@ def _make_model(n_bins, mean=0.5, std=0.3, nu=5.0, seed=0, channels=4):
 
 @pytest.mark.parametrize("n_bins", [8, 32])
 def test_build_model_dimensions(n_bins):
-    """(n_bins, 3) features in, one number out; 3 stages of 32/64/128 channels, halving the length after two."""
+    """(n_bins, 3) features and one magnitude in, one number out; 3 stages of 32/64/128 channels, halving the length
+    after two, and the magnitude joining the 128 pooled features in the dense head."""
     model = build_model(input_shape=(n_bins, 3))
-    assert model.input_shape == (None, n_bins, 3)
+    assert [i.name for i in model.inputs] == ["sed", "magnitude"]
+    assert model.input_shape == [(None, n_bins, 3), (None, 1)]
     assert model.output_shape == (None, 1)
+    head = [layer for layer in model.layers if isinstance(layer, layers.Dense)][-2]
+    assert head.kernel.shape == (128 + 1, 64)
 
     pools = [layer for layer in model.layers if isinstance(layer, layers.MaxPooling1D)]
     assert [tuple(p.output.shape[1:]) for p in pools] == [(n_bins // 2, 32), (n_bins // 4, 64)]
@@ -36,22 +40,35 @@ def test_build_model_dimensions(n_bins):
     assert [a.output.shape[-1] for a in adds] == [32, 32, 64, 64, 128, 128]  # 2 residual blocks per stage
     assert isinstance(model.layers[-1], layers.Dense) and model.layers[-1].units == 1
 
-    x = np.zeros((5, n_bins, 3), dtype=np.float32)
+    x = {"sed": np.zeros((5, n_bins, 3), dtype=np.float32), "magnitude": np.zeros((5, 1), dtype=np.float32)}
     assert model.predict(x, verbose=0).shape == (5, 1)
 
 
 def test_parameter_count_independent_of_n_bins():
     """Global pooling before the head: the weights do not depend on the number of wavelength bins."""
-    assert build_model((8, 3)).count_params() == build_model((32, 3)).count_params() == 273105
+    assert build_model((8, 3)).count_params() == build_model((32, 3)).count_params() == 273169
 
 
 def test_pretrained_matches_default_feature_config():
-    """The pop-cosmos F takes the default features' bins, and their first 3 channels: it predates the brightness."""
+    """The pop-cosmos F takes the default SED features; it predates the magnitude input, which widening adds."""
     F = znn.load_pretrained()
     assert F.input_shape == (None, DEFAULT_FEATURE_CONFIG["n_bins"], 3)
     assert F.output_shape == (None, 1)
     assert isinstance(F.layers[-1], ToRedshift)
-    assert F.count_params() == build_model((DEFAULT_FEATURE_CONFIG["n_bins"], 3)).count_params()
+    assert F.count_params() + 64 == build_model((DEFAULT_FEATURE_CONFIG["n_bins"], 3)).count_params()
+
+
+def test_widened_pretrained_F_reproduces_it_whatever_the_magnitude():
+    F = znn.load_pretrained()
+    core = models.Model(F.inputs, F.layers[-1].input)
+    wide = _widened(core, build_model, (DEFAULT_FEATURE_CONFIG["n_bins"], 3))
+    assert wide.count_params() == build_model((DEFAULT_FEATURE_CONFIG["n_bins"], 3)).count_params()
+    rng = np.random.default_rng(0)
+    sed = rng.normal(size=(16, DEFAULT_FEATURE_CONFIG["n_bins"], 3)).astype(np.float32)
+    magnitude = rng.normal(size=(16, 1)).astype(np.float32)
+    np.testing.assert_allclose(
+        wide.predict({"sed": sed, "magnitude": magnitude}, verbose=0), core.predict(sed, verbose=0), atol=1e-5
+    )
 
 
 # --- building blocks ---------------------------------------------------------------------------------------------
@@ -104,33 +121,18 @@ def test_train_model_uses_every_object_without_validation(catalog, bands, featur
         assert "loss" in h.history and "val_loss" not in h.history
         assert h.params["steps"] == int(np.ceil(len(catalog) / 8))  # every object, in batches of 8
 
-    X, _ = catalog_to_XY(catalog, bands, "i", feature_config)
+    X, _ = catalog_to_inputs(catalog, bands, "i", feature_config)
     assert np.all(np.isfinite(F.predict(X, verbose=0))) and np.all(np.isfinite(G.predict(X, verbose=0)))
 
 
-def test_widened_pretrained_F_reproduces_it_on_the_colour_channels():
-    """The pre-trained F rebuilt for a 4th (brightness) channel: zero weights on it, so the same predictions for any
-    value of the new channel."""
-    F = znn.load_pretrained()
-    core = models.Model(F.inputs[0], F.layers[-1].input)
-    wide = _widened(core, build_model, (DEFAULT_FEATURE_CONFIG["n_bins"], 4))
-    assert wide.input_shape == (None, DEFAULT_FEATURE_CONFIG["n_bins"], 4)
-    rng = np.random.default_rng(0)
-    X = rng.normal(size=(16, DEFAULT_FEATURE_CONFIG["n_bins"], 3)).astype(np.float32)
-    brightness = np.repeat(rng.normal(size=(16, 1, 1)), DEFAULT_FEATURE_CONFIG["n_bins"], axis=1).astype(np.float32)
-    np.testing.assert_allclose(
-        wide.predict(np.concatenate([X, brightness], axis=-1), verbose=0), core.predict(X, verbose=0), atol=1e-5
-    )
-
-
-def test_train_model_from_pretraining_takes_the_brightness(tmp_path, catalog, bands, feature_config):
-    """From the pop-cosmos pre-training (3 channels), F is widened: F and G both take the 4 channels, and the saved
-    model rebuilds them for predict."""
+def test_train_model_from_pretraining_takes_the_magnitude(tmp_path, catalog, bands, feature_config):
+    """From the pop-cosmos pre-training (SED only), F is widened: F and G both take the magnitude, and the saved model
+    rebuilds it for predict."""
     config = {**DEFAULT_FEATURE_CONFIG, "lambda_range": feature_config["lambda_range"]}
     tf.keras.utils.set_random_seed(0)
     model, _ = znn.train_model(build_model, catalog, bands, "i", config, EPOCHS=1, BATCH_SIZE=8)
     F, G, _ = model
-    assert F.input_shape[-1] == G.input_shape[-1] == 4
+    assert len(F.inputs) == len(G.inputs) == 2
 
     path = tmp_path / "model.pkl"
     save_model_file(path, model, bands, "i", config)
@@ -139,18 +141,27 @@ def test_train_model_from_pretraining_takes_the_brightness(tmp_path, catalog, ba
     assert pz.npdf == len(catalog) and np.all(np.isfinite(pz.ancil["zmean"]))
 
 
-def test_models_saved_before_the_brightness_still_predict(tmp_path, catalog, bands, feature_config):
-    """A model file from before the brightness channel (3-channel F and G) predicts from the colour channels alone."""
-    old = _make_model(feature_config["n_bins"], channels=3)
+def _sed_only_network(n_bins):
+    """A network of the layout before the magnitude input: the SED features alone in, one number out."""
+    sed = layers.Input((n_bins, 3))
+    x = layers.GlobalAveragePooling1D()(layers.Conv1D(8, 3, padding="same", activation="relu")(sed))
+    return models.Model(sed, layers.Dense(1)(x))
+
+
+def test_models_saved_before_the_magnitude_still_predict(tmp_path, catalog, bands, feature_config):
+    """A model file from before the magnitude input (F and G on the SED alone) predicts from the SED."""
+    tf.keras.utils.set_random_seed(0)
+    F_core, G = _sed_only_network(feature_config["n_bins"]), _sed_only_network(feature_config["n_bins"])
+    old = (models.Model(F_core.inputs, ToRedshift(0.5, 0.3)(F_core.outputs[0])), G, 5.0)
     path = tmp_path / "old.pkl"
     save_model_file(path, old, bands, "i", feature_config)
     loaded, features = load_model_file(path)
     pz = predict(loaded, catalog, **features)
 
-    X, _ = catalog_to_XY(catalog, bands, "i", feature_config)
+    X, _ = catalog_to_inputs(catalog, bands, "i", feature_config)
     mu, _ = znn.models._location_scale(loaded, X)
     assert pz.npdf == len(catalog)
-    np.testing.assert_allclose(mu, np.log1p(old[0].predict(X[..., :3], verbose=0).ravel()), rtol=1e-5)
+    np.testing.assert_allclose(mu, np.log1p(old[0].predict(X["sed"], verbose=0).ravel()), rtol=1e-5)
 
 
 # --- save / load -------------------------------------------------------------------------------------------------
@@ -167,7 +178,7 @@ def test_save_load_roundtrip(tmp_path, catalog, bands, feature_config):
     assert features["ref_band"] == "i" and features["config"] == feature_config
     assert list(features["filter_curves"]) == list(bands)
 
-    X, _ = catalog_to_XY(catalog, bands, "i", feature_config)
+    X, _ = catalog_to_inputs(catalog, bands, "i", feature_config)
     for orig, back in zip(model[:2], loaded[:2]):
         np.testing.assert_allclose(back.predict(X, verbose=0), orig.predict(X, verbose=0), rtol=1e-6)
     assert isinstance(loaded[0].layers[-1], ToRedshift)

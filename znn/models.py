@@ -5,7 +5,7 @@ import numpy as np
 import tensorflow as tf
 from tensorflow.keras import callbacks, layers, models
 
-from .data import DEFAULT_FEATURE_CONFIG, catalog_to_XY
+from .data import DEFAULT_FEATURE_CONFIG, catalog_to_inputs
 from .io import load_filter_curves
 from .qp_output import DEFAULT_ZMAX, package_pdfs
 
@@ -61,8 +61,14 @@ def _residual_se_block(x, width, kernel_size=3):
 
 
 def build_model(input_shape):
-    inputs = layers.Input(shape=input_shape)
-    x = layers.Conv1D(32, kernel_size=7, padding="same", use_bias=False)(inputs)
+    """
+    The network of F and G: a residual squeeze-excitation CNN over the SED features (input "sed", of shape
+    input_shape, catalog_to_XY's X), whose pooled features are joined by the object's brightness (input "magnitude",
+    one number) in a dense head that outputs one number. Its inputs are those of catalog_to_inputs.
+    """
+    sed = layers.Input(shape=input_shape, name="sed")
+    magnitude = layers.Input(shape=(1,), name="magnitude")
+    x = layers.Conv1D(32, kernel_size=7, padding="same", use_bias=False)(sed)
     x = layers.BatchNormalization()(x)
     x = layers.Activation("relu")(x)
 
@@ -73,10 +79,11 @@ def build_model(input_shape):
             x = layers.MaxPooling1D()(x)
 
     x = layers.GlobalAveragePooling1D()(x)
+    x = layers.Concatenate()([x, magnitude])  # the brightness joins the CNN's features in the dense head
     x = layers.Dense(64, activation="relu")(x)
     x = layers.Dropout(0.3)(x)
     outputs = layers.Dense(1)(x)
-    return models.Model(inputs, outputs)
+    return models.Model([sed, magnitude], outputs)
 
 
 @tf.keras.utils.register_keras_serializable(package="znn")
@@ -112,9 +119,9 @@ def _start(pretraining):
 
 def _widened(start_core, build_model_func, input_shape):
     """
-    start_core (a pre-trained F without its ToRedshift) rebuilt for inputs with more channels than it was trained on:
-    a new build_model_func network with every weight of start_core and, in the first layer's kernel, zeros for the new
-    channels, so that it computes exactly what start_core does until training moves those zeros.
+    start_core, a pre-trained F (without its ToRedshift) from before the magnitude input, rebuilt with it: a new
+    build_model_func network with every weight of start_core and zeros for the magnitude in the first dense layer, so
+    that it computes exactly what start_core does until training moves those zeros.
     """
     model = build_model_func(input_shape=input_shape)
     old, new = start_core.get_weights(), model.get_weights()
@@ -124,9 +131,9 @@ def _widened(start_core, build_model_func, input_shape):
     for k, (w_old, w_new) in enumerate(zip(old, new)):
         if w_old.shape == w_new.shape:
             weights.append(w_old)
-        elif k == 0 and w_old.ndim == 3 and w_old.shape[::2] == w_new.shape[::2] and w_old.shape[1] < w_new.shape[1]:
-            w = np.zeros(w_new.shape, dtype=w_old.dtype)  # (kernel size, input channels, filters)
-            w[:, : w_old.shape[1], :] = w_old
+        elif w_old.ndim == 2 and w_old.shape[1] == w_new.shape[1] and w_old.shape[0] < w_new.shape[0]:
+            w = np.zeros(w_new.shape, dtype=w_old.dtype)  # a dense kernel (inputs, units): rows for the new inputs
+            w[: w_old.shape[0]] = w_old
             weights.append(w)
         else:
             raise ValueError(f"cannot widen weight {k}: {w_old.shape} -> {w_new.shape}")
@@ -134,17 +141,22 @@ def _widened(start_core, build_model_func, input_shape):
     return model
 
 
+def _inputs(network, X):
+    """The inputs X (catalog_to_inputs) as network takes them: only the SED for networks from before the magnitude."""
+    return X if len(network.inputs) > 1 else X["sed"]
+
+
 def train_mean_model(build_model_func, X, Y, EPOCHS=100, BATCH_SIZE=256, pretraining=DEFAULT_PRETRAINING):
     """
     Train F, the network predicting the redshift, with MSE on log(1 + z), on all the objects given (early stopping on
     the training loss). Returns (F, history).
 
-    The target is standardised with the training redshifts; a ToRedshift layer appended to the trained network maps
-    its output back to z. pretraining: what F starts from: "popcosmos" (default, shipped with znn; X must be built
-    with the default feature config), the path of a .keras file (see load_pretrained), a trained model (its F), or
-    None (from scratch). From a pre-training, F keeps its ToRedshift normalisation; nothing is frozen. If X has more
-    channels than the pre-training (the pop-cosmos F takes colours alone, without the brightness channel), the new
-    channels' first-layer weights start at zero, so F starts from exactly the pre-trained predictions.
+    X: the inputs, as catalog_to_inputs returns them. The target is standardised with the training redshifts; a
+    ToRedshift layer appended to the trained network maps its output back to z. pretraining: what F starts from:
+    "popcosmos" (default, shipped with znn; X must be built with the default feature config), the path of a .keras
+    file (see load_pretrained), a trained model (its F), or None (from scratch). From a pre-training, F keeps its
+    ToRedshift normalisation; nothing is frozen. A pre-trained F without the magnitude input (the pop-cosmos one) is
+    given it, with zero weights, so F starts from exactly the pre-trained predictions.
     """
     tf.keras.backend.clear_session()
 
@@ -152,16 +164,16 @@ def train_mean_model(build_model_func, X, Y, EPOCHS=100, BATCH_SIZE=256, pretrai
 
     start = _start(pretraining)
     if start is None:
-        model = build_model_func(input_shape=X.shape[1:])
+        model = build_model_func(input_shape=X["sed"].shape[1:])
         Y_mean, Y_std = T_train.mean(), T_train.std()
     else:
         start_model = tf.keras.models.clone_model(start)  # a copy, so start is left untouched
         start_model.set_weights(start.get_weights())
         to_z = start_model.layers[-1]
         Y_mean, Y_std = to_z.mean, to_z.std
-        model = models.Model(start_model.inputs[0], to_z.input)
-        if model.input_shape[-1] < X.shape[-1]:  # more input channels (the brightness) than the pre-training's
-            model = _widened(model, build_model_func, X.shape[1:])
+        model = models.Model(start_model.inputs, to_z.input)
+        if len(model.inputs) < 2:  # a pre-training from before the magnitude input
+            model = _widened(model, build_model_func, X["sed"].shape[1:])
 
     model.compile(optimizer=tf.keras.optimizers.Adam(1e-3), loss="mse")
     history = model.fit(
@@ -172,7 +184,7 @@ def train_mean_model(build_model_func, X, Y, EPOCHS=100, BATCH_SIZE=256, pretrai
         callbacks=_callbacks(),
         verbose=2,
     )
-    return models.Model(model.inputs[0], ToRedshift(Y_mean, Y_std)(model.outputs[0])), history
+    return models.Model(model.inputs, ToRedshift(Y_mean, Y_std)(model.outputs[0])), history
 
 
 def _student_t_nll(nu):
@@ -197,10 +209,11 @@ def train_scale_model(build_model_func, X, Y, mean_model, nu=DEFAULT_NU, EPOCHS=
     in log(1 + z).
     """
     to_z = mean_model.layers[-1]
-    T_pred = models.Model(mean_model.inputs[0], to_z.input).predict(X, batch_size=4096, verbose=0).ravel()
+    F_core = models.Model(mean_model.inputs, to_z.input)
+    T_pred = F_core.predict(_inputs(mean_model, X), batch_size=4096, verbose=0).ravel()
     R = (np.log1p(Y) - to_z.mean) / to_z.std - T_pred  # F's residuals, in its training units
 
-    model = build_model_func(input_shape=X.shape[1:])
+    model = build_model_func(input_shape=X["sed"].shape[1:])
     model.compile(optimizer=tf.keras.optimizers.Adam(1e-3), loss=_student_t_nll(nu))
     history = model.fit(
         X,
@@ -212,7 +225,7 @@ def train_scale_model(build_model_func, X, Y, mean_model, nu=DEFAULT_NU, EPOCHS=
     )
     # a new (uncompiled) model, so its architecture (save_model_file) does not refer to the custom loss
     offset = layers.Rescaling(1.0, offset=float(np.log(to_z.std**2)))
-    return models.Model(model.inputs[0], offset(model.outputs[0])), history
+    return models.Model(model.inputs, offset(model.outputs[0])), history
 
 
 def _train_model(
@@ -225,7 +238,7 @@ def _train_model(
     pretraining=DEFAULT_PRETRAINING,
 ):
     """
-    Train the model on features X and redshifts Y: F (train_mean_model, from pretraining), then G on F's residuals on
+    Train the model on inputs X (catalog_to_inputs) and redshifts Y: F (train_mean_model, from pretraining), then G on F's residuals on
     the same objects (train_scale_model, from scratch), both on all the objects given.
 
     Returns ((F, G, nu), (F's history, G's history)).
@@ -249,8 +262,8 @@ def train_model(
     pretraining=DEFAULT_PRETRAINING,
 ):
     """
-    Train the model on a catalogue: its features (catalog_to_XY, on the photometry as given; the photometric errors
-    are not used), then F and G (see the top of this module), on every object of the catalogue: early stopping and
+    Train the model on a catalogue: its inputs (catalog_to_inputs: the SED features and the brightness, from the
+    photometry as given; the photometric errors are not used), then F and G (see the top of this module), on every object of the catalogue: early stopping and
     learning-rate reduction follow the training loss. The copula of the model (fit_copula) is then fitted on the same
     training set.
 
@@ -259,43 +272,37 @@ def train_model(
     Y: reference redshifts, in the order of df; by default its "redshift" column.
     nu: degrees of freedom of the Student-t G learns.
     pretraining: what F starts from: "popcosmos" (default, shipped with znn; needs the default feature config), the
-        path of a .keras file, a trained model (its F), or None (from scratch).
-        G always starts from scratch.
+        path of a .keras file, a trained model (its F), or None (from scratch). G always starts from scratch.
 
     Returns ((F, G, nu), (F's history, G's history)).
     """
-    X, Y_catalog = catalog_to_XY(df, bands, ref_band, config, filter_curves=filter_curves)
+    X, Y_catalog = catalog_to_inputs(df, bands, ref_band, config, filter_curves=filter_curves)
     Y = Y_catalog if Y is None else np.asarray(Y)
     return _train_model(build_model_func, X, Y, nu, EPOCHS, BATCH_SIZE, pretraining)
 
 
-def _channels(network, X):
-    """X as network takes it: its first channels only, for networks saved before the brightness channel (3 channels)."""
-    return X[..., : network.input_shape[-1]]
-
-
 def _location_scale(model, X, min_scale=1e-3):
-    """Per-object p(z) parameters of features X: F's prediction mu and G's scale (floored at min_scale), in log(1 + z)."""
+    """Per-object p(z) parameters of inputs X: F's prediction mu and G's scale (floored at min_scale), in log(1 + z)."""
     mean_model, scale_model, _ = model
-    mu = np.log1p(mean_model.predict(_channels(mean_model, X), batch_size=4096, verbose=0).ravel())
-    log_s2 = scale_model.predict(_channels(scale_model, X), batch_size=4096, verbose=0).ravel()
+    mu = np.log1p(mean_model.predict(_inputs(mean_model, X), batch_size=4096, verbose=0).ravel())
+    log_s2 = scale_model.predict(_inputs(scale_model, X), batch_size=4096, verbose=0).ravel()
     scale = np.maximum(np.exp(0.5 * log_s2), min_scale)
     return mu.astype(np.float64), scale.astype(np.float64)
 
 
 def latent(model, X):
     """
-    F's latent representation of features X: the input of its last Dense layer (the features its prediction is a linear
+    F's latent representation of inputs X (catalog_to_inputs): the input of its last Dense layer (the features its prediction is a linear
     function of), shape (N, n_units). Units that are always zero (dead ReLUs) are included.
     """
     mean_model = model[0]
     head = next(layer for layer in reversed(mean_model.layers) if isinstance(layer, layers.Dense))
-    return models.Model(mean_model.inputs[0], head.input).predict(_channels(mean_model, X), batch_size=4096, verbose=0)
+    return models.Model(mean_model.inputs, head.input).predict(_inputs(mean_model, X), batch_size=4096, verbose=0)
 
 
 def _predict(model, X, ids=None, zmax=DEFAULT_ZMAX, min_scale=1e-3):
     """
-    p(z) of features X with a trained model (F, G, nu): a Student-t in log(1 + z) with F's prediction as location,
+    p(z) of inputs X (catalog_to_inputs) with a trained model (F, G, nu): a Student-t in log(1 + z) with F's prediction as location,
     G's scale (floored at min_scale) and nu degrees of freedom, truncated to z in [0, zmax] (see package_pdfs).
     """
     mu, scale = _location_scale(model, X, min_scale)
@@ -310,7 +317,7 @@ def predict(
     with G's scale and nu degrees of freedom, truncated to z in [0, zmax].
 
     df: the catalogue (see znn.io.read_catalog).
-    bands, ref_band, config, filter_curves: the feature settings the model was trained with, as for catalog_to_XY;
+    bands, ref_band, config, filter_curves: the feature settings the model was trained with, as for catalog_to_inputs;
         load_model_file returns them as a dict to pass as **features.
     ids: per-object identifiers for the p(z). Defaults to the sample order index (0..N-1).
 
@@ -320,7 +327,7 @@ def predict(
     Returns the p(z), as a qp interp_irregular Ensemble with zmode, zmean and zstd in its ancil (or the fallback
     DataFrame, see package_pdfs).
     """
-    X, _ = catalog_to_XY(df, bands, ref_band, config, filter_curves=filter_curves)
+    X, _ = catalog_to_inputs(df, bands, ref_band, config, filter_curves=filter_curves)
     return _predict(model, X, ids=ids, zmax=zmax)
 
 
@@ -361,7 +368,7 @@ def load_model_file(path):
     Load a model saved with save_model_file.
 
     Returns (model, features): model is (F, G, nu), and features holds the stored settings as keyword arguments for
-    predict (and catalog_to_XY), i.e. ``pz = predict(model, df, **features)``.
+    predict (and catalog_to_inputs), i.e. ``pz = predict(model, df, **features)``.
     """
     with open(path, "rb") as f:
         payload = pickle.load(f)

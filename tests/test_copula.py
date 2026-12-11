@@ -278,9 +278,9 @@ def test_fit_leaves_out_outliers():
 
 def _make_model(n_bins, seed=0):
     tf.keras.utils.set_random_seed(seed)
-    base = build_model(input_shape=(n_bins, 4))
-    F = models.Model(base.inputs[0], ToRedshift(0.5, 0.3)(base.outputs[0]))
-    G = build_model(input_shape=(n_bins, 4))
+    base = build_model(input_shape=(n_bins, 3))
+    F = models.Model(base.inputs, ToRedshift(0.5, 0.3)(base.outputs[0]))
+    G = build_model(input_shape=(n_bins, 3))
     return F, G, NU
 
 

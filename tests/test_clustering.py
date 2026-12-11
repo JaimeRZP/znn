@@ -160,7 +160,7 @@ def test_fit_and_sample_on_a_catalogue_with_clustering(catalog, bands, feature_c
 
     tf.keras.utils.set_random_seed(0)
     base = build_model(input_shape=(feature_config["n_bins"], 3))
-    model = (models.Model(base.inputs[0], ToRedshift(0.5, 0.3)(base.outputs[0])),
+    model = (models.Model(base.inputs, ToRedshift(0.5, 0.3)(base.outputs[0])),
              build_model(input_shape=(feature_config["n_bins"], 3)), NU)
     df = catalog.copy()
     df["ra"], df["dec"] = _sky(len(df), size_deg=0.05)
