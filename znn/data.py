@@ -14,7 +14,6 @@ __all__ = [
     "transform_data_to_XY",
     "make_incomplete_nir_data",
     "catalog_to_XY",
-    "catalog_to_inputs",
 ]
 
 # Processing settings for catalog_to_XY; the bands themselves are always supplied by the user.
@@ -28,10 +27,6 @@ DEFAULT_FEATURE_CONFIG = {
     "apply_stretch": False,
     "c": 0.8,
     "k": 20,
-    # the networks' second input, the object's brightness: the reference band's magnitude, as
-    # (mag - magnitude_ref) / magnitude_scale
-    "magnitude_ref": 23.0,
-    "magnitude_scale": 2.0,
 }
 
 
@@ -239,8 +234,9 @@ def catalog_to_XY(df, bands, ref_band, config=DEFAULT_FEATURE_CONFIG, filter_cur
     ignored. When it is None (or missing, as in older configs) the grid spans the full range of
     the bands' filter curves.
 
-    Returns (X, Y): X of shape (n_sources, n_bins, 3), and Y the "redshift" column, or None
-    when df has none (e.g. test catalogues).
+    Returns (X, Y): X the networks' inputs, {"sed": features of shape (n_sources, n_bins, 3), "magnitude": the
+    ref_band magnitude as (mag - 23) / 2, shape (n_sources, 1), 0 where missing}, and Y the "redshift" column, or
+    None when df has none (e.g. test catalogues).
     """
     if filter_curves is None:
         filter_curves = load_filter_curves(bands)
@@ -270,21 +266,5 @@ def catalog_to_XY(df, bands, ref_band, config=DEFAULT_FEATURE_CONFIG, filter_cur
         k=config["k"],
         missingY=not has_redshift,
     )
-    return X, (Y if has_redshift else None)
-
-
-def catalog_to_inputs(df, bands, ref_band, config=DEFAULT_FEATURE_CONFIG, filter_curves=None):
-    """
-    The inputs of the networks for a catalogue: catalog_to_XY's features, which hold colours only (every band
-    relative to ref_band), and the object's brightness, one number per object.
-
-    Returns (inputs, Y): inputs a dict with "sed", catalog_to_XY's X, of shape (n_sources, n_bins, 3), and
-    "magnitude", ref_band's magnitude as (mag - config["magnitude_ref"]) / config["magnitude_scale"] (23 and 2 if
-    missing, as in older configs), of shape (n_sources, 1), 0 where the magnitude is missing; and Y as in
-    catalog_to_XY.
-    """
-    X, Y = catalog_to_XY(df, bands, ref_band, config, filter_curves=filter_curves)
-    mag_ref = catalog_to_mags(df, {ref_band: bands[ref_band]}, config["nondetect_value"])[0]
-    magnitude = (mag_ref - config.get("magnitude_ref", 23.0)) / config.get("magnitude_scale", 2.0)
-    magnitude = np.where(np.isfinite(magnitude), magnitude, 0.0).astype(X.dtype)
-    return {"sed": X, "magnitude": magnitude[:, None]}, Y
+    magnitude = np.where(np.isfinite(mag_ref), (mag_ref - 23.0) / 2.0, 0.0).astype(X.dtype)[:, None]
+    return {"sed": X, "magnitude": magnitude}, (Y if has_redshift else None)

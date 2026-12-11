@@ -51,9 +51,3 @@ model, features = znn.load_model_file("model.pkl")
 pz = znn.predict(model, test, **features)
 ```
 
-Each network takes two inputs (`znn.catalog_to_inputs`): the photometry as a coarse SED of colours, every band's
-magnitude minus the reference band's, over wavelength bins (`znn.catalog_to_XY`), and the object's brightness, the
-reference band's magnitude, as one number that joins the CNN's features in the dense head. The pop-cosmos
-pre-trained F, which predates the brightness input, gets it with zero weights, so training starts from the
-pre-trained predictions. Models saved before it still load and predict, from the SED alone.
-

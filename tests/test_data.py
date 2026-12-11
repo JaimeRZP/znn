@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from znn.data import catalog_to_inputs, catalog_to_XY
+from znn.data import catalog_to_XY
 
 N_BINS = 8
 CONFIG = {
@@ -86,6 +86,7 @@ def expected_coverage(row, bands_bins=BAND_BIN):
 
 def test_feature_matrix_shape(box_catalog, box_bands):
     X, Y = catalog_to_XY(box_catalog, box_bands, "i", CONFIG)
+    X = X["sed"]
     assert X.shape == (len(box_catalog), N_BINS, 3)  # (objects, wavelength bins, channels)
     assert Y.shape == (len(box_catalog),)
     np.testing.assert_array_equal(Y, box_catalog["redshift"])
@@ -95,12 +96,14 @@ def test_feature_matrix_shape(box_catalog, box_bands):
 @pytest.mark.parametrize("n_bins", [4, 8, 16, 32])
 def test_shape_follows_n_bins(box_catalog, box_bands, n_bins):
     X, _ = catalog_to_XY(box_catalog, box_bands, "i", {**CONFIG, "n_bins": n_bins})
+    X = X["sed"]
     assert X.shape == (len(box_catalog), n_bins, 3)
     np.testing.assert_allclose(X[0, :, 1], np.linspace(0, 1, n_bins))
 
 
 def test_shape_without_redshift(box_catalog, box_bands):
     X, Y = catalog_to_XY(box_catalog.drop(columns="redshift"), box_bands, "i", CONFIG)
+    X = X["sed"]
     assert X.shape == (len(box_catalog), N_BINS, 3)
     assert Y is None
 
@@ -111,6 +114,7 @@ def test_shape_without_redshift(box_catalog, box_bands):
 @pytest.mark.parametrize("obj", range(4))
 def test_sed_is_band_colours_in_filter_bins_and_zero_elsewhere(box_catalog, box_bands, obj):
     X, _ = catalog_to_XY(box_catalog, box_bands, "i", CONFIG)
+    X = X["sed"]
     row = box_catalog.iloc[obj]
     np.testing.assert_allclose(X[obj, :, 0], expected_sed(row), atol=1e-12)
 
@@ -118,6 +122,7 @@ def test_sed_is_band_colours_in_filter_bins_and_zero_elsewhere(box_catalog, box_
 def test_sed_spelled_out(box_catalog, box_bands):
     """Object 0 (u, g, r, i = 25, 24, 23, 22), relative to i: 3, 2, 1, 0 in bins 1, 3, 4, 6."""
     X, _ = catalog_to_XY(box_catalog, box_bands, "i", CONFIG)
+    X = X["sed"]
     np.testing.assert_allclose(X[0, :, 0], [0, 3, 0, 2, 1, 0, 0, 0], atol=1e-12)
     np.testing.assert_allclose(X[0, :, 2], [0, 1, 0, 1, 1, 0, 1, 0], atol=1e-12)
 
@@ -125,18 +130,21 @@ def test_sed_spelled_out(box_catalog, box_bands):
 def test_flat_sed_is_zero_everywhere(box_catalog, box_bands):
     """Object 1 has the same magnitude in every band: nothing left after subtracting the reference band."""
     X, _ = catalog_to_XY(box_catalog, box_bands, "i", CONFIG)
+    X = X["sed"]
     np.testing.assert_allclose(X[1, :, 0], 0.0, atol=1e-12)
 
 
 @pytest.mark.parametrize("obj", range(4))
 def test_coverage_is_one_in_observed_filter_bins_and_zero_elsewhere(box_catalog, box_bands, obj):
     X, _ = catalog_to_XY(box_catalog, box_bands, "i", CONFIG)
+    X = X["sed"]
     np.testing.assert_allclose(X[obj, :, 2], expected_coverage(box_catalog.iloc[obj]), atol=1e-12)
 
 
 def test_non_detection_empties_its_bin(box_catalog, box_bands):
     """Object 2 has no g: bin 3 is zero in both the SED and the coverage, the other bands are unaffected."""
     X, _ = catalog_to_XY(box_catalog, box_bands, "i", CONFIG)
+    X = X["sed"]
     assert X[2, BAND_BIN["g"], 0] == pytest.approx(0, abs=1e-12)
     assert X[2, BAND_BIN["g"], 2] == pytest.approx(0, abs=1e-12)
     for b in ("u", "r", "i"):
@@ -145,11 +153,13 @@ def test_non_detection_empties_its_bin(box_catalog, box_bands):
 
 def test_wavelength_label_channel(box_catalog, box_bands):
     X, _ = catalog_to_XY(box_catalog, box_bands, "i", CONFIG)
+    X = X["sed"]
     np.testing.assert_allclose(X[:, :, 1], np.tile(np.linspace(0, 1, N_BINS), (len(box_catalog), 1)))
 
 
 def test_band_missing_from_catalog_is_unobserved(box_catalog, box_bands):
     X, _ = catalog_to_XY(box_catalog.drop(columns="mag_u"), box_bands, "i", CONFIG)
+    X = X["sed"]
     np.testing.assert_allclose(X[:, BAND_BIN["u"], 0], 0, atol=1e-12)
     np.testing.assert_allclose(X[:, BAND_BIN["u"], 2], 0, atol=1e-12)
 
@@ -159,6 +169,7 @@ def test_wide_filter_fills_all_its_bins(tmp_path):
     bands = write_bands(tmp_path, {"g": box(bin_edges(2)[0], bin_edges(4)[1]), "i": box(*bin_edges(6))})
     df = pd.DataFrame({"mag_g": [23.5], "mag_i": [22.0]})
     X, _ = catalog_to_XY(df, bands, "i", CONFIG)
+    X = X["sed"]
     np.testing.assert_allclose(X[0, :, 0], [0, 0, 1.5, 1.5, 1.5, 0, 0, 0], atol=1e-12)
     np.testing.assert_allclose(X[0, :, 2], [0, 0, 1, 1, 1, 0, 1, 0], atol=1e-12)
 
@@ -171,33 +182,15 @@ def test_overlapping_filters_share_their_bin(tmp_path):
     )
     df = pd.DataFrame({"mag_g": [24.0], "mag_r": [23.0], "mag_i": [22.0]})
     X, _ = catalog_to_XY(df, bands, "i", CONFIG)
+    X = X["sed"]
     np.testing.assert_allclose(X[0, :, 0], [0, 0, 2.0, 1.5, 0, 0, 0, 0], atol=1e-12)
     np.testing.assert_allclose(X[0, :, 2], [0, 0, 1, 1, 0, 0, 1, 0], atol=1e-12)
 
 
-# --- the brightness, the networks' second input ------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("ref, scale", [(23.0, 2.0), (20.0, 1.0)])
-def test_inputs_are_the_features_and_the_reference_magnitude(box_catalog, box_bands, ref, scale):
-    config = {**CONFIG, "magnitude_ref": ref, "magnitude_scale": scale}
-    inputs, Y = catalog_to_inputs(box_catalog, box_bands, "i", config)
-    X, Y_xy = catalog_to_XY(box_catalog, box_bands, "i", config)
-    assert set(inputs) == {"sed", "magnitude"}
-    np.testing.assert_array_equal(inputs["sed"], X)
-    np.testing.assert_array_equal(Y, Y_xy)
-    assert inputs["magnitude"].shape == (len(box_catalog), 1)
-    np.testing.assert_allclose(inputs["magnitude"][:, 0], (box_catalog["mag_i"].to_numpy() - ref) / scale)
-
-
-def test_magnitude_defaults_for_configs_without_its_settings(box_catalog, box_bands):
-    """CONFIG has no magnitude keys, like configs saved before them: magnitude_ref 23 and magnitude_scale 2."""
-    inputs, _ = catalog_to_inputs(box_catalog, box_bands, "i", CONFIG)
-    np.testing.assert_allclose(inputs["magnitude"][:, 0], (box_catalog["mag_i"].to_numpy() - 23.0) / 2.0)
-
-
-def test_missing_reference_magnitude_is_magnitude_ref(box_catalog, box_bands):
+def test_magnitude_input_is_the_scaled_reference_magnitude(box_catalog, box_bands):
     catalog = box_catalog.copy()
-    catalog.loc[1, "mag_i"] = np.inf  # not observed in the reference band
-    inputs, _ = catalog_to_inputs(catalog, box_bands, "i", CONFIG)
-    assert inputs["magnitude"][1, 0] == 0.0 and np.all(np.isfinite(inputs["sed"]))
+    catalog.loc[1, "mag_i"] = np.inf  # missing: 0
+    X, _ = catalog_to_XY(catalog, box_bands, "i", CONFIG)
+    expected = (catalog["mag_i"].to_numpy() - 23.0) / 2.0
+    expected[1] = 0.0
+    np.testing.assert_allclose(X["magnitude"][:, 0], expected)
