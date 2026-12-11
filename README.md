@@ -51,3 +51,9 @@ model, features = znn.load_model_file("model.pkl")
 pz = znn.predict(model, test, **features)
 ```
 
+The features are the object's colours (every band's magnitude minus the reference band's), the wavelength of each
+bin, the bins' coverage by the observed bands and the object's brightness (the reference band's magnitude), so both
+networks see how faint an object is. The pop-cosmos pre-trained F, trained on the first three alone, is widened to
+take the brightness: its weights start at zero, so training starts from the pre-trained predictions. Models saved
+before the brightness channel still load and predict, from the first three channels.
+

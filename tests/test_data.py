@@ -86,7 +86,7 @@ def expected_coverage(row, bands_bins=BAND_BIN):
 
 def test_feature_matrix_shape(box_catalog, box_bands):
     X, Y = catalog_to_XY(box_catalog, box_bands, "i", CONFIG)
-    assert X.shape == (len(box_catalog), N_BINS, 3)  # (objects, wavelength bins, channels)
+    assert X.shape == (len(box_catalog), N_BINS, 4)  # (objects, wavelength bins, channels)
     assert Y.shape == (len(box_catalog),)
     np.testing.assert_array_equal(Y, box_catalog["redshift"])
     assert np.all(np.isfinite(X))
@@ -95,13 +95,13 @@ def test_feature_matrix_shape(box_catalog, box_bands):
 @pytest.mark.parametrize("n_bins", [4, 8, 16, 32])
 def test_shape_follows_n_bins(box_catalog, box_bands, n_bins):
     X, _ = catalog_to_XY(box_catalog, box_bands, "i", {**CONFIG, "n_bins": n_bins})
-    assert X.shape == (len(box_catalog), n_bins, 3)
+    assert X.shape == (len(box_catalog), n_bins, 4)
     np.testing.assert_allclose(X[0, :, 1], np.linspace(0, 1, n_bins))
 
 
 def test_shape_without_redshift(box_catalog, box_bands):
     X, Y = catalog_to_XY(box_catalog.drop(columns="redshift"), box_bands, "i", CONFIG)
-    assert X.shape == (len(box_catalog), N_BINS, 3)
+    assert X.shape == (len(box_catalog), N_BINS, 4)
     assert Y is None
 
 
@@ -173,3 +173,28 @@ def test_overlapping_filters_share_their_bin(tmp_path):
     X, _ = catalog_to_XY(df, bands, "i", CONFIG)
     np.testing.assert_allclose(X[0, :, 0], [0, 0, 2.0, 1.5, 0, 0, 0, 0], atol=1e-12)
     np.testing.assert_allclose(X[0, :, 2], [0, 0, 1, 1, 0, 0, 1, 0], atol=1e-12)
+
+
+# --- the brightness channel --------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("ref, scale", [(23.0, 2.0), (20.0, 1.0)])
+def test_brightness_channel_is_reference_magnitude_in_every_bin(box_catalog, box_bands, ref, scale):
+    X, _ = catalog_to_XY(box_catalog, box_bands, "i", {**CONFIG, "brightness_ref": ref, "brightness_scale": scale})
+    expected = (box_catalog["mag_i"].to_numpy() - ref) / scale
+    np.testing.assert_allclose(X[:, :, 3], np.repeat(expected[:, None], N_BINS, axis=1))
+
+
+def test_brightness_channel_defaults_for_configs_without_its_settings(box_catalog, box_bands):
+    """CONFIG has no brightness keys, like configs saved before them: brightness_ref 23 and brightness_scale 2."""
+    X, _ = catalog_to_XY(box_catalog, box_bands, "i", CONFIG)
+    X_default, _ = catalog_to_XY(box_catalog, box_bands, "i", {**CONFIG, "brightness_ref": 23.0, "brightness_scale": 2.0})
+    np.testing.assert_array_equal(X, X_default)
+
+
+def test_brightness_channel_without_reference_magnitude_is_brightness_ref(box_catalog, box_bands):
+    catalog = box_catalog.copy()
+    catalog.loc[1, "mag_i"] = np.inf  # not observed in the reference band
+    X, _ = catalog_to_XY(catalog, box_bands, "i", CONFIG)
+    assert np.all(np.isfinite(X))
+    np.testing.assert_array_equal(X[1, :, 3], 0.0)

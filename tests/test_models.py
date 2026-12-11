@@ -6,17 +6,17 @@ from tensorflow.keras import layers, models
 
 import znn
 from znn.data import DEFAULT_FEATURE_CONFIG, catalog_to_XY
-from znn.models import ToRedshift, _student_t_nll, build_model, load_model_file, predict, save_model_file
+from znn.models import ToRedshift, _student_t_nll, _widened, build_model, load_model_file, predict, save_model_file
 
 qp = pytest.importorskip("qp")
 
 
-def _make_model(n_bins, mean=0.5, std=0.3, nu=5.0, seed=0):
+def _make_model(n_bins, mean=0.5, std=0.3, nu=5.0, seed=0, channels=4):
     """An untrained (F, G, nu) with the layout train_model returns: F ends in ToRedshift."""
     tf.keras.utils.set_random_seed(seed)
-    base = build_model(input_shape=(n_bins, 3))
+    base = build_model(input_shape=(n_bins, channels))
     F = models.Model(base.inputs[0], ToRedshift(mean, std)(base.outputs[0]))
-    G = build_model(input_shape=(n_bins, 3))
+    G = build_model(input_shape=(n_bins, channels))
     return F, G, nu
 
 
@@ -46,6 +46,7 @@ def test_parameter_count_independent_of_n_bins():
 
 
 def test_pretrained_matches_default_feature_config():
+    """The pop-cosmos F takes the default features' bins, and their first 3 channels: it predates the brightness."""
     F = znn.load_pretrained()
     assert F.input_shape == (None, DEFAULT_FEATURE_CONFIG["n_bins"], 3)
     assert F.output_shape == (None, 1)
@@ -105,6 +106,51 @@ def test_train_model_uses_every_object_without_validation(catalog, bands, featur
 
     X, _ = catalog_to_XY(catalog, bands, "i", feature_config)
     assert np.all(np.isfinite(F.predict(X, verbose=0))) and np.all(np.isfinite(G.predict(X, verbose=0)))
+
+
+def test_widened_pretrained_F_reproduces_it_on_the_colour_channels():
+    """The pre-trained F rebuilt for a 4th (brightness) channel: zero weights on it, so the same predictions for any
+    value of the new channel."""
+    F = znn.load_pretrained()
+    core = models.Model(F.inputs[0], F.layers[-1].input)
+    wide = _widened(core, build_model, (DEFAULT_FEATURE_CONFIG["n_bins"], 4))
+    assert wide.input_shape == (None, DEFAULT_FEATURE_CONFIG["n_bins"], 4)
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(16, DEFAULT_FEATURE_CONFIG["n_bins"], 3)).astype(np.float32)
+    brightness = np.repeat(rng.normal(size=(16, 1, 1)), DEFAULT_FEATURE_CONFIG["n_bins"], axis=1).astype(np.float32)
+    np.testing.assert_allclose(
+        wide.predict(np.concatenate([X, brightness], axis=-1), verbose=0), core.predict(X, verbose=0), atol=1e-5
+    )
+
+
+def test_train_model_from_pretraining_takes_the_brightness(tmp_path, catalog, bands, feature_config):
+    """From the pop-cosmos pre-training (3 channels), F is widened: F and G both take the 4 channels, and the saved
+    model rebuilds them for predict."""
+    config = {**DEFAULT_FEATURE_CONFIG, "lambda_range": feature_config["lambda_range"]}
+    tf.keras.utils.set_random_seed(0)
+    model, _ = znn.train_model(build_model, catalog, bands, "i", config, EPOCHS=1, BATCH_SIZE=8)
+    F, G, _ = model
+    assert F.input_shape[-1] == G.input_shape[-1] == 4
+
+    path = tmp_path / "model.pkl"
+    save_model_file(path, model, bands, "i", config)
+    loaded, features = load_model_file(path)
+    pz = predict(loaded, catalog, **features)
+    assert pz.npdf == len(catalog) and np.all(np.isfinite(pz.ancil["zmean"]))
+
+
+def test_models_saved_before_the_brightness_still_predict(tmp_path, catalog, bands, feature_config):
+    """A model file from before the brightness channel (3-channel F and G) predicts from the colour channels alone."""
+    old = _make_model(feature_config["n_bins"], channels=3)
+    path = tmp_path / "old.pkl"
+    save_model_file(path, old, bands, "i", feature_config)
+    loaded, features = load_model_file(path)
+    pz = predict(loaded, catalog, **features)
+
+    X, _ = catalog_to_XY(catalog, bands, "i", feature_config)
+    mu, _ = znn.models._location_scale(loaded, X)
+    assert pz.npdf == len(catalog)
+    np.testing.assert_allclose(mu, np.log1p(old[0].predict(X[..., :3], verbose=0).ravel()), rtol=1e-5)
 
 
 # --- save / load -------------------------------------------------------------------------------------------------

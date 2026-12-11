@@ -110,6 +110,30 @@ def _start(pretraining):
     return pretraining[0] if isinstance(pretraining, tuple) else pretraining
 
 
+def _widened(start_core, build_model_func, input_shape):
+    """
+    start_core (a pre-trained F without its ToRedshift) rebuilt for inputs with more channels than it was trained on:
+    a new build_model_func network with every weight of start_core and, in the first layer's kernel, zeros for the new
+    channels, so that it computes exactly what start_core does until training moves those zeros.
+    """
+    model = build_model_func(input_shape=input_shape)
+    old, new = start_core.get_weights(), model.get_weights()
+    if len(old) != len(new):
+        raise ValueError("the pre-trained F and build_model_func do not have the same architecture")
+    weights = []
+    for k, (w_old, w_new) in enumerate(zip(old, new)):
+        if w_old.shape == w_new.shape:
+            weights.append(w_old)
+        elif k == 0 and w_old.ndim == 3 and w_old.shape[::2] == w_new.shape[::2] and w_old.shape[1] < w_new.shape[1]:
+            w = np.zeros(w_new.shape, dtype=w_old.dtype)  # (kernel size, input channels, filters)
+            w[:, : w_old.shape[1], :] = w_old
+            weights.append(w)
+        else:
+            raise ValueError(f"cannot widen weight {k}: {w_old.shape} -> {w_new.shape}")
+    model.set_weights(weights)
+    return model
+
+
 def train_mean_model(build_model_func, X, Y, EPOCHS=100, BATCH_SIZE=256, pretraining=DEFAULT_PRETRAINING):
     """
     Train F, the network predicting the redshift, with MSE on log(1 + z), on all the objects given (early stopping on
@@ -118,7 +142,9 @@ def train_mean_model(build_model_func, X, Y, EPOCHS=100, BATCH_SIZE=256, pretrai
     The target is standardised with the training redshifts; a ToRedshift layer appended to the trained network maps
     its output back to z. pretraining: what F starts from: "popcosmos" (default, shipped with znn; X must be built
     with the default feature config), the path of a .keras file (see load_pretrained), a trained model (its F), or
-    None (from scratch). From a pre-training, F keeps its ToRedshift normalisation; nothing is frozen.
+    None (from scratch). From a pre-training, F keeps its ToRedshift normalisation; nothing is frozen. If X has more
+    channels than the pre-training (the pop-cosmos F takes colours alone, without the brightness channel), the new
+    channels' first-layer weights start at zero, so F starts from exactly the pre-trained predictions.
     """
     tf.keras.backend.clear_session()
 
@@ -134,6 +160,8 @@ def train_mean_model(build_model_func, X, Y, EPOCHS=100, BATCH_SIZE=256, pretrai
         to_z = start_model.layers[-1]
         Y_mean, Y_std = to_z.mean, to_z.std
         model = models.Model(start_model.inputs[0], to_z.input)
+        if model.input_shape[-1] < X.shape[-1]:  # more input channels (the brightness) than the pre-training's
+            model = _widened(model, build_model_func, X.shape[1:])
 
     model.compile(optimizer=tf.keras.optimizers.Adam(1e-3), loss="mse")
     history = model.fit(
@@ -231,7 +259,8 @@ def train_model(
     Y: reference redshifts, in the order of df; by default its "redshift" column.
     nu: degrees of freedom of the Student-t G learns.
     pretraining: what F starts from: "popcosmos" (default, shipped with znn; needs the default feature config), the
-        path of a .keras file, a trained model (its F), or None (from scratch). G always starts from scratch.
+        path of a .keras file, a trained model (its F), or None (from scratch).
+        G always starts from scratch.
 
     Returns ((F, G, nu), (F's history, G's history)).
     """
@@ -240,11 +269,17 @@ def train_model(
     return _train_model(build_model_func, X, Y, nu, EPOCHS, BATCH_SIZE, pretraining)
 
 
+def _channels(network, X):
+    """X as network takes it: its first channels only, for networks saved before the brightness channel (3 channels)."""
+    return X[..., : network.input_shape[-1]]
+
+
 def _location_scale(model, X, min_scale=1e-3):
     """Per-object p(z) parameters of features X: F's prediction mu and G's scale (floored at min_scale), in log(1 + z)."""
     mean_model, scale_model, _ = model
-    mu = np.log1p(mean_model.predict(X, batch_size=4096, verbose=0).ravel())
-    scale = np.maximum(np.exp(0.5 * scale_model.predict(X, batch_size=4096, verbose=0).ravel()), min_scale)
+    mu = np.log1p(mean_model.predict(_channels(mean_model, X), batch_size=4096, verbose=0).ravel())
+    log_s2 = scale_model.predict(_channels(scale_model, X), batch_size=4096, verbose=0).ravel()
+    scale = np.maximum(np.exp(0.5 * log_s2), min_scale)
     return mu.astype(np.float64), scale.astype(np.float64)
 
 
@@ -255,7 +290,7 @@ def latent(model, X):
     """
     mean_model = model[0]
     head = next(layer for layer in reversed(mean_model.layers) if isinstance(layer, layers.Dense))
-    return models.Model(mean_model.inputs[0], head.input).predict(X, batch_size=4096, verbose=0)
+    return models.Model(mean_model.inputs[0], head.input).predict(_channels(mean_model, X), batch_size=4096, verbose=0)
 
 
 def _predict(model, X, ids=None, zmax=DEFAULT_ZMAX, min_scale=1e-3):
