@@ -135,12 +135,6 @@ def train_mean_model(build_model_func, X, Y, EPOCHS=100, BATCH_SIZE=256, pretrai
         to_z = start_model.layers[-1]
         Y_mean, Y_std = to_z.mean, to_z.std
         model = models.Model(start_model.inputs, to_z.input)
-        if len(model.inputs) == 1:  # the pop-cosmos F predates the magnitude input: add it with zero weights
-            weights = model.get_weights()
-            model = build_model_func(input_shape=X["sed"].shape[1:])
-            k = next(i for i, (w, v) in enumerate(zip(weights, model.get_weights())) if w.shape != v.shape)
-            weights[k] = np.vstack([weights[k], np.zeros_like(weights[k][:1])])
-            model.set_weights(weights)
 
     model.compile(optimizer=tf.keras.optimizers.Adam(1e-3), loss="mse")
     history = model.fit(

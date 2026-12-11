@@ -45,18 +45,13 @@ def test_parameter_count_independent_of_n_bins():
     assert build_model((8, 3)).count_params() == build_model((32, 3)).count_params() == 273169
 
 
+@pytest.mark.xfail(strict=True, reason="the pop-cosmos pre-training predates the magnitude input (#36): retrain it")
 def test_pretrained_matches_default_feature_config():
     F = znn.load_pretrained()
-    assert F.input_shape == (None, DEFAULT_FEATURE_CONFIG["n_bins"], 3)
+    assert F.input_shape == [(None, DEFAULT_FEATURE_CONFIG["n_bins"], 3), (None, 1)]
     assert F.output_shape == (None, 1)
     assert isinstance(F.layers[-1], ToRedshift)
-    assert F.count_params() + 64 == build_model((DEFAULT_FEATURE_CONFIG["n_bins"], 3)).count_params()  # + magnitude
-
-
-def test_train_from_pretraining_adds_the_magnitude(catalog, bands, feature_config):
-    config = {**DEFAULT_FEATURE_CONFIG, "lambda_range": feature_config["lambda_range"]}
-    (F, G, _), _ = znn.train_model(build_model, catalog, bands, "i", config, EPOCHS=1, BATCH_SIZE=8)
-    assert len(F.inputs) == len(G.inputs) == 2
+    assert F.count_params() == build_model((DEFAULT_FEATURE_CONFIG["n_bins"], 3)).count_params()
 
 
 # --- building blocks ---------------------------------------------------------------------------------------------
