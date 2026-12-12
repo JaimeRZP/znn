@@ -126,6 +126,15 @@ def test_mode_is_peak_of_exact_density(ensemble, refs, i):
     assert ensemble.ancil["zmode"][i] == pytest.approx(expected, abs=2e-5)
 
 
+@pytest.mark.parametrize("scale", [1.4, 3.0])
+def test_mode_of_very_wide_pdf_is_zero(scale):
+    """Wider than sqrt((nu + 1)^2 / (4 nu)) ~ 1.34 the density has no interior peak: it falls from z = 0."""
+    zmode = package_pdfs(np.log1p([0.5, 2.0]), np.full(2, scale), NU).ancil["zmode"]
+    assert np.all(np.ravel(zmode) == 0.0)
+    z = np.linspace(0, ZMAX, 3001)
+    assert np.all(np.diff(TruncatedLogT(np.log1p(2.0), scale).pdf(z)) < 0)
+
+
 def test_untruncated_limit_quantiles_are_shifted_t():
     """Far from the edges the truncation is negligible: quantiles are expm1(mu + scale * t.ppf(q))."""
     mu, scale = np.log1p([1.0]), np.array([0.01])

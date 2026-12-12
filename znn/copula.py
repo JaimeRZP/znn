@@ -6,6 +6,20 @@ from .data import DEFAULT_FEATURE_CONFIG, catalog_to_XY
 from .models import _location_scale, latent
 from .qp_output import DEFAULT_ZMAX, _mode, pz_cdf, pz_ppf
 
+try:  # optional extension: the copula's spatial (clustering) term, only if TreeCorr is installed
+    from . import clustering as _cl
+except ModuleNotFoundError as e:
+    if e.name != "treecorr":
+        raise
+    _cl = None
+
+
+def _clustering_module():
+    """znn.clustering, or an ImportError saying how to install it."""
+    if _cl is None:
+        raise ImportError('the copula\'s clustering term needs TreeCorr: pip install "znn[clustering]"')
+    return _cl
+
 __all__ = ["fit_copula", "sample_redshifts", "DEFAULT_NZ_BINS"]
 
 DEFAULT_NZ_BINS = np.linspace(0.0, DEFAULT_ZMAX, 61)  # the n(z) bins: 60 bins of width 0.05 on [0, 3]
@@ -22,6 +36,9 @@ _EIG_FLOOR = 1e-12
 #   n_fit      number of objects rho was fitted on (outliers excluded)
 #   n_bins     number of n(z) bins with at least one of them
 #   pit_std    standard deviation of the u_j of the fit sample (divided out before the fit)
+#   clustering None, or the spatial term (see znn.clustering): Corr(g_j, g_k) gets
+#              rho exp(-theta_jk^2 / 2 sigma_theta^2) exp(-Delta_jk^2 / 2 sigma_dz^2), with theta_jk the angular
+#              separation and Delta_jk that of log(1 + z_F); sampling then needs the positions
 
 def _pca_basis(xi):
     """Units active on the training set, their mean <xi> and Lambda^-1/2 V^T (Eq. pca), from training latents xi."""
@@ -49,14 +66,17 @@ def _cos_theta(w1, w2):
     return _unit(np.atleast_2d(w1)) @ _unit(np.atleast_2d(w2)).T
 
 
-def _sample_g(w, a, eps, rho):
+def _sample_g(w, a, eps, rho, spatial=None, rho_spatial=0.0):
     """
     g_j = sqrt(rho) w_j . a / |w_j| + sqrt(1 - rho) eps_j (Eq. neuron-copula), for the columns (draws) of a (n_active,
     n_draws) and eps (N, n_draws). An object with w_j = 0 gets g_j = eps_j, so that every g_j has unit variance.
+    With a spatial term: spatial (N, n_draws), the field of variance rho_spatial is added and eps takes the rest,
+    sqrt(1 - rho - rho_spatial) eps_j.
     """
     d = _unit(w)
     shared = rho * np.sum(d**2, axis=1, keepdims=True)  # rho, or 0 for w_j = 0
-    return np.sqrt(rho) * (d @ a) + np.sqrt(1 - shared) * eps
+    g = np.sqrt(rho) * (d @ a) + np.sqrt(1 - shared - rho_spatial) * eps
+    return g if spatial is None else g + spatial
 
 
 def _redshifts_from_g(g, mu, scale, nu, zmax=DEFAULT_ZMAX):
@@ -121,7 +141,8 @@ def _fit_rho(u_q, M_q, wbar_q, min_count=2):
     return float(res.x)
 
 
-def _fit_copula(xi, mu, scale, nu, z_ref, outlier=4.0, bins=DEFAULT_NZ_BINS, zmax=DEFAULT_ZMAX):
+def _fit_copula(xi, mu, scale, nu, z_ref, outlier=4.0, bins=DEFAULT_NZ_BINS, zmax=DEFAULT_ZMAX, ra=None, dec=None,
+                clustering=False, clustering_kwargs=None):
     """fit_copula on arrays: training latents xi, p(z) parameters mu, scale, nu and reference redshifts z_ref."""
     xi = np.asarray(xi, dtype=np.float64)
     mu, scale, bins = np.asarray(mu), np.asarray(scale), np.asarray(bins, dtype=np.float64)
@@ -133,13 +154,22 @@ def _fit_copula(xi, mu, scale, nu, z_ref, outlier=4.0, bins=DEFAULT_NZ_BINS, zma
     n_bins = len(bins) - 1
     u_q, M_q = _bin_pit_means(u[keep] / pit_std, q, n_bins)
     wbar_q = _bin_mean_directions(_pca_projection(copula, xi[keep]), q, n_bins)
-    copula.update(rho=_fit_rho(u_q, M_q, wbar_q), bins=bins, n_fit=int(keep.sum()), n_bins=int(np.sum(M_q > 0)),
-                  pit_std=pit_std)
+    rho = _fit_rho(u_q, M_q, wbar_q)
+    spatial = None
+    if clustering:
+        cl = _clustering_module()
+        if ra is None or dec is None:
+            raise ValueError("the clustering term needs the positions ra, dec of the fit sample")
+        spatial = cl.fit_clustering(np.asarray(ra)[keep], np.asarray(dec)[keep], mu[keep], u[keep] / pit_std,
+                                     rho_max=_RHO_MAX - rho,
+                                     **(clustering_kwargs or {}))
+    copula.update(rho=rho, bins=bins, n_fit=int(keep.sum()), n_bins=int(np.sum(M_q > 0)), pit_std=pit_std,
+                  clustering=spatial)
     return copula
 
 
 def fit_copula(model, df, bands, ref_band, config=DEFAULT_FEATURE_CONFIG, filter_curves=None, Y=None, outlier=4.0,
-               bins=DEFAULT_NZ_BINS, zmax=DEFAULT_ZMAX):
+               bins=DEFAULT_NZ_BINS, zmax=DEFAULT_ZMAX, clustering=False, clustering_kwargs=None, positions=("ra", "dec")):
     """
     Fit the copula of a trained model (F, H, nu) on its training set: the same labelled catalogue (and reference
     redshifts Y) that train_model was given (see the top of the module).
@@ -149,6 +179,9 @@ def fit_copula(model, df, bands, ref_band, config=DEFAULT_FEATURE_CONFIG, filter
     Y: reference redshifts, in the order of df; by default its "redshift" column.
     outlier: objects whose PIT normal score exceeds this in absolute value are left out of the fit.
     bins: edges of the n(z) bins the objects are grouped in, by the mode of their p(z).
+    clustering: if True, adds a spatial term, a Gaussian in angular separation times a Gaussian in log(1 + z_F),
+        fitted on the pair correlations of the PIT scores of df (see znn.clustering; needs the optional TreeCorr,
+        ``pip install "znn[clustering]"``, and the columns positions = (ra, dec) of df in degrees). clustering_kwargs go to znn.clustering.fit_clustering.
 
     Returns the copula as a dict (see the top of the module).
     """
@@ -158,20 +191,34 @@ def fit_copula(model, df, bands, ref_band, config=DEFAULT_FEATURE_CONFIG, filter
         raise ValueError("fit_copula needs reference redshifts: a 'redshift' column in df, or Y")
     z_ref = np.asarray(z_ref, dtype=np.float64)
     mu, scale = _location_scale(model, X)
-    return _fit_copula(latent(model, X), mu, scale, model[2], z_ref, outlier, bins, zmax)
+    ra, dec = (df[positions[0]].to_numpy(), df[positions[1]].to_numpy()) if clustering else (None, None)
+    return _fit_copula(latent(model, X), mu, scale, model[2], z_ref, outlier, bins, zmax, ra, dec, clustering,
+                       clustering_kwargs)
 
 
-def _sample(copula, xi, mu, scale, nu, n_draws, rng, rho=None, chunk=50_000, zmax=DEFAULT_ZMAX):
+def _sample(copula, xi, mu, scale, nu, n_draws, rng, rho=None, chunk=50_000, zmax=DEFAULT_ZMAX, ra=None, dec=None,
+            clustering=True):
     """sample_redshifts on arrays: (n_draws, N) draws, float32."""
     rho = copula["rho"] if rho is None else float(rho)
     n = len(mu)
     a = rng.standard_normal((int(np.sum(copula["active"])), n_draws))  # common to all objects
+    spatial = copula.get("clustering") if clustering else None
+    if spatial is not None:
+        cl = _clustering_module()
+        if ra is None or dec is None:
+            raise ValueError("this copula has a clustering term: sampling needs the positions ra, dec")
+        features = cl.draw_features(spatial, n_draws, rng)  # common to all objects
+        vec = cl.unit_vectors(ra, dec)
     out = np.empty((n_draws, n), dtype=np.float32)
     for i in range(0, n, chunk):
         sl = slice(i, min(i + chunk, n))
         # (objects, draws) layout: consecutive chunks of eps are the rows of one (N, n_draws) draw, whatever the chunk
         eps = rng.standard_normal((sl.stop - sl.start, n_draws))
-        g = _sample_g(_pca_projection(copula, xi[sl]), a, eps, rho)
+        if spatial is None:
+            g = _sample_g(_pca_projection(copula, xi[sl]), a, eps, rho)
+        else:
+            field = cl.spatial_field(spatial, vec[sl], mu[sl], features)
+            g = _sample_g(_pca_projection(copula, xi[sl]), a, eps, rho, field, float(spatial["rho"]))
         out[:, sl] = _redshifts_from_g(g, mu[sl], scale[sl], nu, zmax).T
     return out
 
@@ -189,16 +236,21 @@ def sample_redshifts(
     rho=None,
     chunk=50_000,
     zmax=DEFAULT_ZMAX,
+    clustering=True,
+    positions=("ra", "dec"),
 ):
     """
     Joint redshift draws for a catalogue from a trained model (F, H, nu) and its copula (the dict fit_copula returns):
     each object's redshift is marginally distributed exactly as its p(z) (the Student-t of predict), and objects that
-    are similar in the latent space of F are correlated (see the top of the module). Histogramming one draw of all
+    are similar in the latent space of F are correlated (see the top of the module), and with a clustering term also
+    objects close on the sky and in F's prediction (see znn.clustering). Histogramming one draw of all
     objects gives one n(z) realization.
 
     df, bands, ref_band, config, filter_curves: the catalogue and the model's feature settings, as for predict.
     n_draws: number of joint draws. rng: a numpy Generator (or a seed); the draws do not depend on chunk.
     rho: overrides the copula's rho (0 gives independent sampling from the same p(z)s).
+    clustering: False leaves out the copula's spatial term, if it has one (otherwise it needs TreeCorr, as for the
+        fit, and the columns positions = (ra, dec) of df, in degrees).
     chunk: objects at a time, to bound memory with large catalogues.
 
     Returns an array (n_draws, N) of redshifts, float32, in the order of df.
@@ -206,4 +258,7 @@ def sample_redshifts(
     rng = np.random.default_rng(rng)
     X, _ = catalog_to_XY(df, bands, ref_band, config, filter_curves=filter_curves)
     mu, scale = _location_scale(model, X)
-    return _sample(copula, latent(model, X), mu, scale, model[2], n_draws, rng, rho, chunk, zmax)
+    ra = dec = None
+    if clustering and copula.get("clustering") is not None:
+        ra, dec = df[positions[0]].to_numpy(), df[positions[1]].to_numpy()
+    return _sample(copula, latent(model, X), mu, scale, model[2], n_draws, rng, rho, chunk, zmax, ra, dec, clustering)
