@@ -91,20 +91,33 @@ def test_student_t_nll_minimised_at_true_scale():
 # --- training ----------------------------------------------------------------------------------------------------
 
 
-def test_train_model_uses_every_object_without_validation(catalog, bands, feature_config):
-    """train_model trains on the whole catalogue it is given (no internal split): early stopping on the training loss."""
+def test_train_model_cross_fits_F_and_G(tmp_path, catalog, bands, feature_config):
+    """F_A and F_B each train on half of the catalogue and G on all of it (no validation split); F is their average."""
     tf.keras.utils.set_random_seed(0)
-    model, (h_mean, h_scale) = znn.train_model(
+    model, ((h_a, h_b), h_scale) = znn.train_model(
         build_model, catalog, bands, "i", feature_config, EPOCHS=2, BATCH_SIZE=8, pretraining=None
     )
     F, G, nu = model
-    assert nu == znn.DEFAULT_NU and isinstance(F.layers[-1], ToRedshift)
-    for h in (h_mean, h_scale):
+    assert nu == znn.DEFAULT_NU
+    n = len(catalog)
+    for h, n_fit in ((h_a, n // 2), (h_b, n - n // 2), (h_scale, n)):
         assert "loss" in h.history and "val_loss" not in h.history
-        assert h.params["steps"] == int(np.ceil(len(catalog) / 8))  # every object, in batches of 8
+        assert h.params["steps"] == int(np.ceil(n_fit / 8))  # in batches of 8
 
     X, _ = catalog_to_XY(catalog, bands, "i", feature_config)
-    assert np.all(np.isfinite(F.predict(X, verbose=0))) and np.all(np.isfinite(G.predict(X, verbose=0)))
+    F_a, F_b = (layer for layer in F.layers if isinstance(layer, models.Model))
+    assert isinstance(F_a.layers[-1], ToRedshift) and isinstance(F_b.layers[-1], ToRedshift)
+    halves = 0.5 * (F_a.predict(X, verbose=0) + F_b.predict(X, verbose=0))
+    np.testing.assert_allclose(F.predict(X, verbose=0), halves, rtol=1e-5)
+    assert np.all(np.isfinite(G.predict(X, verbose=0)))
+    assert znn.latent(model, X).shape == (n, 64)
+    save_model_file(tmp_path / "model.pkl", model, bands, "i", feature_config)
+    loaded, _ = load_model_file(tmp_path / "model.pkl")
+    np.testing.assert_allclose(loaded[0].predict(X, verbose=0), F.predict(X, verbose=0), rtol=1e-6)
+
+    # a trained model as pretraining: F_A and F_B start from its F_A
+    tf.keras.utils.set_random_seed(1)
+    znn.train_model(build_model, catalog, bands, "i", feature_config, EPOCHS=1, BATCH_SIZE=8, pretraining=model)
 
 
 # --- save / load -------------------------------------------------------------------------------------------------

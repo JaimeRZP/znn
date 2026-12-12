@@ -103,11 +103,18 @@ def _callbacks():
     return [early_stop, reduce_lr]
 
 
+def _first(F):
+    """A single network of F: F itself, or F_A if F is the average of F_A and F_B (see _train_model)."""
+    halves = [layer for layer in F.layers if isinstance(layer, models.Model)]
+    return halves[0] if halves else F
+
+
 def _start(pretraining):
-    """The model F starts from: None (from scratch), load_pretrained(pretraining), or a trained model's F."""
+    """The model F starts from: None (from scratch), load_pretrained(pretraining), or a trained model's F (F_A)."""
     if isinstance(pretraining, str):
         return load_pretrained(pretraining)
-    return pretraining[0] if isinstance(pretraining, tuple) else pretraining
+    start = pretraining[0] if isinstance(pretraining, tuple) else pretraining
+    return None if start is None else _first(start)
 
 
 def train_mean_model(build_model_func, X, Y, EPOCHS=100, BATCH_SIZE=256, pretraining=DEFAULT_PRETRAINING):
@@ -158,7 +165,7 @@ def _student_t_nll(nu):
     return loss
 
 
-def train_scale_model(build_model_func, X, Y, mean_model, nu=DEFAULT_NU, EPOCHS=100, BATCH_SIZE=256):
+def train_scale_model(build_model_func, X, Y, mean_model, nu=DEFAULT_NU, EPOCHS=100, BATCH_SIZE=256, R=None):
     """
     Train G, the network predicting the spread of F's residuals, with F (mean_model) fixed: G learns the log squared
     scale of a Student-t with nu degrees of freedom around F's prediction, by its negative log-likelihood. G is a new
@@ -166,11 +173,13 @@ def train_scale_model(build_model_func, X, Y, mean_model, nu=DEFAULT_NU, EPOCHS=
     loss). Returns (G, history).
 
     G is trained in the standardised log(1 + z) of F; a fixed offset appended to the trained network puts its output
-    in log(1 + z).
+    in log(1 + z). R: F's residuals, in its training units (log(1 + z) / its ToRedshift std); by default those of
+    mean_model on X.
     """
     to_z = mean_model.layers[-1]
-    T_pred = models.Model(mean_model.inputs[0], to_z.input).predict(X, batch_size=4096, verbose=0).ravel()
-    R = (np.log1p(Y) - to_z.mean) / to_z.std - T_pred  # F's residuals, in its training units
+    if R is None:
+        T_pred = models.Model(mean_model.inputs[0], to_z.input).predict(X, batch_size=4096, verbose=0).ravel()
+        R = (np.log1p(Y) - to_z.mean) / to_z.std - T_pred
 
     model = build_model_func(input_shape=X.shape[1:])
     model.compile(optimizer=tf.keras.optimizers.Adam(1e-3), loss=_student_t_nll(nu))
@@ -197,14 +206,30 @@ def _train_model(
     pretraining=DEFAULT_PRETRAINING,
 ):
     """
-    Train the model on features X and redshifts Y: F (train_mean_model, from pretraining), then G on F's residuals on
-    the same objects (train_scale_model, from scratch), both on all the objects given.
+    Train the model on features X and redshifts Y, by cross-fitting, so that G learns the errors of F on objects F
+    has not seen: the objects are split into two random halves A and B, F_A is trained on A and F_B on B
+    (train_mean_model, from pretraining), and G on all the objects (train_scale_model, from scratch), each with the
+    residual of the F that did not see it. F is the average of F_A and F_B.
 
-    Returns ((F, G, nu), (F's history, G's history)).
+    Returns ((F, G, nu), ((F_A's history, F_B's history), G's history)).
     """
-    mean_model, mean_history = train_mean_model(build_model_func, X, Y, EPOCHS, BATCH_SIZE, pretraining)
-    scale_model, scale_history = train_scale_model(build_model_func, X, Y, mean_model, nu, EPOCHS, BATCH_SIZE)
-    return (mean_model, scale_model, float(nu)), (mean_history, scale_history)
+    n = len(Y)
+    perm = np.random.default_rng(0).permutation(n)
+    halves = np.sort(perm[: n // 2]), np.sort(perm[n // 2 :])
+    F_halves, mean_histories, R = [], [], np.empty(n)
+    for k, (fit, out) in enumerate([halves, halves[::-1]]):
+        F_k, history = train_mean_model(build_model_func, X[fit], Y[fit], EPOCHS, BATCH_SIZE, pretraining)
+        # distinct names: train_mean_model's clear_session restarts Keras's naming
+        F_halves.append(models.Model(F_k.inputs[0], F_k.outputs[0], name="F_" + "AB"[k]))
+        mean_histories.append(history)
+        R[out] = np.log1p(Y[out]) - np.log1p(F_k.predict(X[out], batch_size=4096, verbose=0).ravel())
+    R /= F_halves[0].layers[-1].std  # in F_A's training units, as train_scale_model expects
+    scale_model, scale_history = train_scale_model(
+        build_model_func, X, Y, F_halves[0], nu, EPOCHS, BATCH_SIZE, R=R
+    )
+    inputs = F_halves[0].inputs[0]
+    mean_model = models.Model(inputs, layers.Average()([F(inputs) for F in F_halves]))
+    return (mean_model, scale_model, float(nu)), (tuple(mean_histories), scale_history)
 
 
 def train_model(
@@ -222,9 +247,9 @@ def train_model(
 ):
     """
     Train the model on a catalogue: its features (catalog_to_XY, on the photometry as given; the photometric errors
-    are not used), then F and G (see the top of this module), on every object of the catalogue: early stopping and
-    learning-rate reduction follow the training loss. The copula of the model (fit_copula) is then fitted on the same
-    training set.
+    are not used), then F and G (see the top of this module), by cross-fitting on two halves of the catalogue (see
+    _train_model): G learns the errors of F on objects F has not seen. Early stopping and learning-rate reduction
+    follow the training loss. The copula of the model (fit_copula) is then fitted on the same training set.
 
     df: the training catalogue (see znn.io.read_catalog).
     bands, ref_band, config, filter_curves: feature settings, as for catalog_to_XY.
@@ -233,7 +258,7 @@ def train_model(
     pretraining: what F starts from: "popcosmos" (default, shipped with znn; needs the default feature config), the
         path of a .keras file, a trained model (its F), or None (from scratch). G always starts from scratch.
 
-    Returns ((F, G, nu), (F's history, G's history)).
+    Returns ((F, G, nu), ((F_A's history, F_B's history), G's history)).
     """
     X, Y_catalog = catalog_to_XY(df, bands, ref_band, config, filter_curves=filter_curves)
     Y = Y_catalog if Y is None else np.asarray(Y)
@@ -253,7 +278,7 @@ def latent(model, X):
     F's latent representation of features X: the input of its last Dense layer (the features its prediction is a linear
     function of), shape (N, n_units). Units that are always zero (dead ReLUs) are included.
     """
-    mean_model = model[0]
+    mean_model = _first(model[0])  # F_A's, for a cross-fitted F
     head = next(layer for layer in reversed(mean_model.layers) if isinstance(layer, layers.Dense))
     return models.Model(mean_model.inputs[0], head.input).predict(X, batch_size=4096, verbose=0)
 
