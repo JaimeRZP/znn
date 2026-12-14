@@ -20,8 +20,7 @@ dependencies = [
 
 [project.optional-dependencies]
 qp = ["qp-prob>=1.0.1"]
-clustering = ["treecorr", "numexpr"]
-test = ["pytest", "qp-prob>=1.0.1", "pyarrow", "treecorr"]
+test = ["pytest", "qp-prob>=1.0.1", "pyarrow"]
 
 [tool.setuptools]
 packages = ["znn"]
