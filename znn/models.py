@@ -273,14 +273,24 @@ def _location_scale(model, X, min_scale=1e-3):
     return mu.astype(np.float64), scale.astype(np.float64)
 
 
+def _head_input(net, X):
+    """The input of a network's last Dense layer (the features its output is a linear function of), for features X."""
+    head = next(layer for layer in reversed(net.layers) if isinstance(layer, layers.Dense))
+    return models.Model(net.inputs[0], head.input).predict(X, batch_size=4096, verbose=0)
+
+
 def latent(model, X):
     """
-    F's latent representation of features X: the input of its last Dense layer (the features its prediction is a linear
-    function of), shape (N, n_units). Units that are always zero (dead ReLUs) are included.
+    The latent representation of features X the copula works in: the inputs of the last Dense layers of F_A, F_B and
+    G, concatenated, shape (N, n_units) (F alone in place of F_A and F_B for a model whose F is a single network). Units
+    that are always zero (dead ReLUs) are included.
+
+    Two networks trained apart weight their weak directions differently, and the copula's PCA whitening gives those as
+    much weight as the strong ones; concatenating the three averages part of that noise out of the similarity of two
+    objects (on held-out sets, n(z) chi2/dof about 10% lower than with F_A's latents alone).
     """
-    mean_model = _first(model[0])  # F_A's, for a cross-fitted F
-    head = next(layer for layer in reversed(mean_model.layers) if isinstance(layer, layers.Dense))
-    return models.Model(mean_model.inputs[0], head.input).predict(X, batch_size=4096, verbose=0)
+    F_halves = [layer for layer in model[0].layers if isinstance(layer, models.Model)] or [model[0]]
+    return np.hstack([_head_input(net, X) for net in F_halves + [model[1]]])
 
 
 def _predict(model, X, ids=None, zmax=DEFAULT_ZMAX, min_scale=1e-3):

@@ -110,7 +110,9 @@ def test_train_model_cross_fits_F_and_G(tmp_path, catalog, bands, feature_config
     halves = 0.5 * (F_a.predict(X, verbose=0) + F_b.predict(X, verbose=0))
     np.testing.assert_allclose(F.predict(X, verbose=0), halves, rtol=1e-5)
     assert np.all(np.isfinite(G.predict(X, verbose=0)))
-    assert znn.latent(model, X).shape == (n, 64)
+    # the copula's latents: F_A's, F_B's and G's, concatenated
+    np.testing.assert_allclose(znn.latent(model, X)[:, :64], znn.models._head_input(F_a, X), rtol=1e-6)
+    assert znn.latent(model, X).shape == (n, 3 * 64)
     save_model_file(tmp_path / "model.pkl", model, bands, "i", feature_config)
     loaded, _ = load_model_file(tmp_path / "model.pkl")
     np.testing.assert_allclose(loaded[0].predict(X, verbose=0), F.predict(X, verbose=0), rtol=1e-6)

@@ -242,7 +242,7 @@ def sample_redshifts(
     """
     Joint redshift draws for a catalogue from a trained model (F, H, nu) and its copula (the dict fit_copula returns):
     each object's redshift is marginally distributed exactly as its p(z) (the Student-t of predict), and objects that
-    are similar in the latent space of F are correlated (see the top of the module), and with a clustering term also
+    are similar in the latent space of F and G (see latent) are correlated (see the top of the module), and with a clustering term also
     objects close on the sky and in F's prediction (see znn.clustering). Histogramming one draw of all
     objects gives one n(z) realization.
 
