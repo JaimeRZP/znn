@@ -3,7 +3,7 @@ from scipy import stats
 from scipy.optimize import minimize_scalar
 
 from .data import DEFAULT_FEATURE_CONFIG, catalog_to_XY
-from .models import _location_scale, latent
+from .models import _location_scale, _out_of_fold_location, latent
 from .qp_output import DEFAULT_ZMAX, _mode, pz_cdf, pz_ppf
 
 __all__ = ["fit_copula", "sample_redshifts", "DEFAULT_NZ_BINS"]
@@ -29,6 +29,10 @@ _SHIFT_CHUNK = 20_000  # objects at a time, to bound the memory of that integral
 #                   beyond the outer edges, the outer groups)
 #   nz_shift        per group, on the training set: mean reference redshift - mean of the p(z) means
 #   nz_shift_err    its standard error
+#   nz_shift_fit    "out_of_fold": each training object's p(z) located (and grouped) by the half of a cross-fitted F
+#                   that did not see it, as F locates the objects it is applied to; "in_sample": by F itself (an F
+#                   that is a single network), which has fitted the training objects and makes the correction
+#                   optimistic
 # Every draw of the objects of a group is shifted by nz_shift, plus nz_shift_err times a standard normal common to
 # the group in that draw, and clipped to [0, zmax]: the mean of the n(z) of each group moves to the training set's.
 
@@ -169,8 +173,12 @@ def _nz_shift(mu, scale, nu, z_ref, edges, zmax=DEFAULT_ZMAX):
     return np.where(M > 0, shift, 0.0), np.where(M > 1, err, 0.0)
 
 
-def _fit_copula(xi, mu, scale, nu, z_ref, outlier=4.0, bins=DEFAULT_NZ_BINS, zmax=DEFAULT_ZMAX, nz_shift_edges=None):
-    """fit_copula on arrays: training latents xi, p(z) parameters mu, scale, nu and reference redshifts z_ref."""
+def _fit_copula(xi, mu, scale, nu, z_ref, outlier=4.0, bins=DEFAULT_NZ_BINS, zmax=DEFAULT_ZMAX, nz_shift_edges=None,
+                nz_shift_mu=None):
+    """
+    fit_copula on arrays: training latents xi, p(z) parameters mu, scale, nu and reference redshifts z_ref.
+    nz_shift_mu: the out-of-fold locations the n(z) mean correction is fitted with (None: mu, in sample).
+    """
     xi = np.asarray(xi, dtype=np.float64)
     mu, scale, bins = np.asarray(mu), np.asarray(scale), np.asarray(bins, dtype=np.float64)
     copula = _pca_basis(xi)
@@ -185,8 +193,11 @@ def _fit_copula(xi, mu, scale, nu, z_ref, outlier=4.0, bins=DEFAULT_NZ_BINS, zma
     copula.update(rho=rho, bins=bins, n_fit=int(keep.sum()), n_bins=int(np.sum(M_q > 0)), pit_std=pit_std)
     if nz_shift_edges is not None:
         edges = np.asarray(nz_shift_edges, dtype=np.float64)
-        shift, err = _nz_shift(mu, scale, nu, np.asarray(z_ref, dtype=np.float64), edges, zmax)
-        copula.update(nz_shift_edges=edges, nz_shift=shift, nz_shift_err=err)
+        out_of_fold = nz_shift_mu is not None
+        shift_mu = np.asarray(nz_shift_mu, dtype=np.float64) if out_of_fold else mu
+        shift, err = _nz_shift(shift_mu, scale, nu, np.asarray(z_ref, dtype=np.float64), edges, zmax)
+        copula.update(nz_shift_edges=edges, nz_shift=shift, nz_shift_err=err,
+                      nz_shift_fit="out_of_fold" if out_of_fold else "in_sample")
     return copula
 
 
@@ -203,7 +214,9 @@ def fit_copula(model, df, bands, ref_band, config=DEFAULT_FEATURE_CONFIG, filter
     bins: edges of the n(z) bins the objects are grouped in, by the mode of their p(z).
     nz_shift_edges: if given, edges in z of F's prediction (e.g. the tomographic bins): the n(z) mean correction of
         each group of objects is fitted on the training set too, and applied by sample_redshifts (see the top of the
-        module). rho is fitted as without it.
+        module). For a cross-fitted model it is fitted out of fold: each training object is located, and grouped, by
+        the half of F that did not see it (so df must be the training set in the order train_model was given it).
+        rho is fitted as without it.
 
     Returns the copula as a dict (see the top of the module).
     """
@@ -213,7 +226,8 @@ def fit_copula(model, df, bands, ref_band, config=DEFAULT_FEATURE_CONFIG, filter
         raise ValueError("fit_copula needs reference redshifts: a 'redshift' column in df, or Y")
     z_ref = np.asarray(z_ref, dtype=np.float64)
     mu, scale = _location_scale(model, X)
-    return _fit_copula(latent(model, X), mu, scale, model[2], z_ref, outlier, bins, zmax, nz_shift_edges)
+    shift_mu = None if nz_shift_edges is None else _out_of_fold_location(model, X)
+    return _fit_copula(latent(model, X), mu, scale, model[2], z_ref, outlier, bins, zmax, nz_shift_edges, shift_mu)
 
 
 def _sample(copula, xi, mu, scale, nu, n_draws, rng, rho=None, chunk=50_000, zmax=DEFAULT_ZMAX):

@@ -6,7 +6,16 @@ from tensorflow.keras import layers, models
 
 import znn
 from znn.data import DEFAULT_FEATURE_CONFIG, catalog_to_XY
-from znn.models import ToRedshift, _student_t_nll, build_model, load_model_file, predict, save_model_file
+from znn.models import (
+    ToRedshift,
+    _cross_fit_halves,
+    _out_of_fold_location,
+    _student_t_nll,
+    build_model,
+    load_model_file,
+    predict,
+    save_model_file,
+)
 
 qp = pytest.importorskip("qp")
 
@@ -92,7 +101,10 @@ def test_student_t_nll_minimised_at_true_scale():
 
 
 def test_train_model_cross_fits_F_and_G(tmp_path, catalog, bands, feature_config):
-    """F_A and F_B each train on half of the catalogue and G on all of it (no validation split); F is their average."""
+    """
+    F_A and F_B each train on half of the catalogue, with the other half as validation set (their early stopping), and
+    G on all of it (no validation set); F is their average.
+    """
     tf.keras.utils.set_random_seed(0)
     model, ((h_a, h_b), h_scale) = znn.train_model(
         build_model, catalog, bands, "i", feature_config, EPOCHS=2, BATCH_SIZE=8, pretraining=None
@@ -101,8 +113,9 @@ def test_train_model_cross_fits_F_and_G(tmp_path, catalog, bands, feature_config
     assert nu == znn.DEFAULT_NU
     n = len(catalog)
     for h, n_fit in ((h_a, n // 2), (h_b, n - n // 2), (h_scale, n)):
-        assert "loss" in h.history and "val_loss" not in h.history
+        assert "loss" in h.history
         assert h.params["steps"] == int(np.ceil(n_fit / 8))  # in batches of 8
+    assert "val_loss" in h_a.history and "val_loss" in h_b.history and "val_loss" not in h_scale.history
 
     X, _ = catalog_to_XY(catalog, bands, "i", feature_config)
     F_a, F_b = (layer for layer in F.layers if isinstance(layer, models.Model))
@@ -116,10 +129,35 @@ def test_train_model_cross_fits_F_and_G(tmp_path, catalog, bands, feature_config
     save_model_file(tmp_path / "model.pkl", model, bands, "i", feature_config)
     loaded, _ = load_model_file(tmp_path / "model.pkl")
     np.testing.assert_allclose(loaded[0].predict(X, verbose=0), F.predict(X, verbose=0), rtol=1e-6)
+    # out of fold, also from the saved model: F_B's prediction on half A, F_A's on half B
+    A, B = _cross_fit_halves(n)
+    expected = np.empty(n)
+    expected[A] = np.log1p(F_b.predict(X[A], verbose=0).ravel())
+    expected[B] = np.log1p(F_a.predict(X[B], verbose=0).ravel())
+    for m in (model, loaded):
+        np.testing.assert_allclose(_out_of_fold_location(m, X), expected, rtol=1e-5)
 
     # a trained model as pretraining: F_A and F_B start from its F_A
     tf.keras.utils.set_random_seed(1)
     znn.train_model(build_model, catalog, bands, "i", feature_config, EPOCHS=1, BATCH_SIZE=8, pretraining=model)
+
+
+def test_train_mean_model_stops_on_the_validation_loss_and_keeps_its_best_epoch(feature_config):
+    """With a validation set, F is the network of the epoch of lowest validation loss, not of the last epoch."""
+    from znn.models import train_mean_model
+
+    rng = np.random.default_rng(5)
+    n, n_bins = 64, feature_config["n_bins"]
+    X = rng.normal(size=(n, n_bins, 3)).astype(np.float32)
+    Y = rng.uniform(0.1, 1.5, n)  # labels unrelated to X: F can only memorize them, and the validation loss rises
+    X_val, Y_val = rng.normal(size=(32, n_bins, 3)).astype(np.float32), rng.uniform(0.1, 1.5, 32)
+    tf.keras.utils.set_random_seed(0)
+    F, h = train_mean_model(build_model, X, Y, EPOCHS=12, BATCH_SIZE=16, pretraining=None, validation=(X_val, Y_val))
+    val = np.asarray(h.history["val_loss"])
+    to_z = F.layers[-1]
+    pred = models.Model(F.inputs[0], to_z.input).predict(X_val, verbose=0).ravel()
+    best = np.mean((pred - (np.log1p(Y_val) - to_z.mean) / to_z.std) ** 2)
+    assert best == pytest.approx(val.min(), rel=1e-3)  # the restored weights: those of the lowest validation loss
 
 
 # --- save / load -------------------------------------------------------------------------------------------------
@@ -158,3 +196,33 @@ def test_loaded_model_predicts_without_filter_files(tmp_path, catalog, bands, fe
     np.testing.assert_array_equal(pz.ancil["object_id"], np.arange(len(catalog)) + 1000)
     np.testing.assert_allclose(pz.ancil["zmean"], expected.ancil["zmean"], rtol=1e-5)
     np.testing.assert_allclose(pz.objdata["xvals"], expected.objdata["xvals"], rtol=1e-5)
+
+
+
+# --- out-of-fold locations ---------------------------------------------------------------------------------------
+
+
+def _constant_net(shape, z, name):
+    """A network predicting the redshift z for every object."""
+    inputs = layers.Input(shape)
+    out = layers.Dense(1, kernel_initializer="zeros", bias_initializer=tf.keras.initializers.Constant(z))(
+        layers.Flatten()(inputs))
+    return models.Model(inputs, out, name=name)
+
+
+def test_out_of_fold_location_takes_each_object_from_the_half_that_did_not_see_it():
+    n, shape = 101, (8, 3)
+    F_A, F_B = _constant_net(shape, 0.2, "F_A"), _constant_net(shape, 0.7, "F_B")
+    inputs = layers.Input(shape)
+    F = models.Model(inputs, layers.Average()([F_A(inputs), F_B(inputs)]))
+    X = np.random.default_rng(0).normal(size=(n, *shape)).astype(np.float32)
+    mu = _out_of_fold_location((F, None, 5.0), X)
+    A, B = _cross_fit_halves(n)
+    assert len(A) + len(B) == n and not np.intersect1d(A, B).size
+    np.testing.assert_allclose(mu[A], np.log1p(0.7), rtol=1e-6)  # F_B's: F_B was trained on B
+    np.testing.assert_allclose(mu[B], np.log1p(0.2), rtol=1e-6)  # F_A's
+
+
+def test_out_of_fold_location_is_none_for_a_single_network():
+    F, G, nu = _make_model(8)
+    assert _out_of_fold_location((F, G, nu), np.zeros((5, 8, 3), np.float32)) is None
