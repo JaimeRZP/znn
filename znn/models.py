@@ -97,9 +97,10 @@ class ToRedshift(layers.Layer):
         return config
 
 
-def _callbacks():
-    early_stop = callbacks.EarlyStopping(monitor="loss", patience=5, restore_best_weights=True)
-    reduce_lr = callbacks.ReduceLROnPlateau(monitor="loss", factor=0.5, patience=3, min_lr=1e-6, verbose=1)
+def _callbacks(monitor="loss"):
+    """Early stopping (restoring the best weights) and learning-rate reduction, both following monitor."""
+    early_stop = callbacks.EarlyStopping(monitor=monitor, patience=5, restore_best_weights=True)
+    reduce_lr = callbacks.ReduceLROnPlateau(monitor=monitor, factor=0.5, patience=3, min_lr=1e-6, verbose=1)
     return [early_stop, reduce_lr]
 
 
@@ -117,10 +118,15 @@ def _start(pretraining):
     return None if start is None else _first(start)
 
 
-def train_mean_model(build_model_func, X, Y, EPOCHS=100, BATCH_SIZE=256, pretraining=DEFAULT_PRETRAINING):
+def train_mean_model(build_model_func, X, Y, EPOCHS=100, BATCH_SIZE=256, pretraining=DEFAULT_PRETRAINING,
+                     validation=None):
     """
-    Train F, the network predicting the redshift, with MSE on log(1 + z), on all the objects given (early stopping on
-    the training loss). Returns (F, history).
+    Train F, the network predicting the redshift, with MSE on log(1 + z), on all the objects given. Returns
+    (F, history).
+
+    validation: (X_val, Y_val), objects F is not trained on: early stopping and learning-rate reduction then follow
+    the loss on them, and F is the network of the epoch where it was lowest (the training loss keeps falling as F
+    memorizes the labels of its training objects, noisy ones included). By default they follow the training loss.
 
     The target is standardised with the training redshifts; a ToRedshift layer appended to the trained network maps
     its output back to z. pretraining: what F starts from: "popcosmos" (default, shipped with znn; X must be built
@@ -142,13 +148,18 @@ def train_mean_model(build_model_func, X, Y, EPOCHS=100, BATCH_SIZE=256, pretrai
         Y_mean, Y_std = to_z.mean, to_z.std
         model = models.Model(start_model.inputs[0], to_z.input)
 
+    if validation is not None:
+        X_val, Y_val = validation
+        validation = (X_val, (np.log1p(Y_val) - Y_mean) / Y_std)  # standardised as the training target
+
     model.compile(optimizer=tf.keras.optimizers.Adam(1e-3), loss="mse")
     history = model.fit(
         X,
         (T_train - Y_mean) / Y_std,
         epochs=EPOCHS,
         batch_size=BATCH_SIZE,
-        callbacks=_callbacks(),
+        validation_data=validation,
+        callbacks=_callbacks("loss" if validation is None else "val_loss"),
         verbose=2,
     )
     return models.Model(model.inputs[0], ToRedshift(Y_mean, Y_std)(model.outputs[0])), history
@@ -196,6 +207,35 @@ def train_scale_model(build_model_func, X, Y, mean_model, nu=DEFAULT_NU, EPOCHS=
     return models.Model(model.inputs[0], offset(model.outputs[0])), history
 
 
+def _cross_fit_halves(n):
+    """The halves (A, B) of n training objects, sorted indices: F_A is trained on A, F_B on B (_train_model)."""
+    perm = np.random.default_rng(0).permutation(n)
+    return np.sort(perm[: n // 2]), np.sort(perm[n // 2 :])
+
+
+def _mean_halves(mean_model):
+    """F_A and F_B of a cross-fitted F (the average of the two), or None for an F that is a single network."""
+    halves = [layer for layer in mean_model.layers if isinstance(layer, models.Model)]
+    if len(halves) != 2:
+        return None
+    by_name = {layer.name: layer for layer in halves}
+    return (by_name["F_A"], by_name["F_B"]) if set(by_name) == {"F_A", "F_B"} else tuple(halves)
+
+
+def _out_of_fold_location(model, X):
+    """
+    F's prediction mu, in log(1 + z), of each object of the training set X (in the order train_model was given it)
+    from the half of F that did not see it: F_B's on half A, F_A's on half B. None for an F that is a single network.
+    """
+    F_halves = _mean_halves(model[0])
+    if F_halves is None:
+        return None
+    mu = np.empty(len(X))
+    for F_k, out in zip(F_halves, _cross_fit_halves(len(X))[::-1]):  # F_A on B, F_B on A
+        mu[out] = np.log1p(F_k.predict(X[out], batch_size=4096, verbose=0).ravel())
+    return mu
+
+
 def _train_model(
     build_model_func,
     X,
@@ -209,16 +249,18 @@ def _train_model(
     Train the model on features X and redshifts Y, by cross-fitting, so that G learns the errors of F on objects F
     has not seen: the objects are split into two random halves A and B, F_A is trained on A and F_B on B
     (train_mean_model, from pretraining), and G on all the objects (train_scale_model, from scratch), each with the
-    residual of the F that did not see it. F is the average of F_A and F_B.
+    residual of the F that did not see it. F is the average of F_A and F_B. Each half is the validation set of the
+    other: F_A stops early where its loss on B is lowest, and F_B on A (B then chooses F_A's last epoch, a single
+    number fitted on half the objects: the residuals G learns are as good as unseen).
 
     Returns ((F, G, nu), ((F_A's history, F_B's history), G's history)).
     """
     n = len(Y)
-    perm = np.random.default_rng(0).permutation(n)
-    halves = np.sort(perm[: n // 2]), np.sort(perm[n // 2 :])
+    halves = _cross_fit_halves(n)
     F_halves, mean_histories, R = [], [], np.empty(n)
     for k, (fit, out) in enumerate([halves, halves[::-1]]):
-        F_k, history = train_mean_model(build_model_func, X[fit], Y[fit], EPOCHS, BATCH_SIZE, pretraining)
+        F_k, history = train_mean_model(build_model_func, X[fit], Y[fit], EPOCHS, BATCH_SIZE, pretraining,
+                                        validation=(X[out], Y[out]))
         # distinct names: train_mean_model's clear_session restarts Keras's naming
         F_halves.append(models.Model(F_k.inputs[0], F_k.outputs[0], name="F_" + "AB"[k]))
         mean_histories.append(history)
@@ -249,7 +291,7 @@ def train_model(
     Train the model on a catalogue: its features (catalog_to_XY, on the photometry as given; the photometric errors
     are not used), then F and G (see the top of this module), by cross-fitting on two halves of the catalogue (see
     _train_model): G learns the errors of F on objects F has not seen. Early stopping and learning-rate reduction
-    follow the training loss. The copula of the model (fit_copula) is then fitted on the same training set.
+    follow the loss on the other half for F_A and F_B, and the training loss for G. The copula of the model (fit_copula) is then fitted on the same training set.
 
     df: the training catalogue (see znn.io.read_catalog).
     bands, ref_band, config, filter_curves: feature settings, as for catalog_to_XY.

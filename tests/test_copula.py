@@ -364,6 +364,25 @@ def test_fit_with_shift_edges_keeps_rho_and_stores_the_correction():
     assert shifted["rho"] == plain["rho"] and "nz_shift" not in plain
     np.testing.assert_array_equal(shifted["nz_shift_edges"], [0.0, 0.6, 3.0])
     assert shifted["nz_shift"].shape == shifted["nz_shift_err"].shape == (2,)
+    assert shifted["nz_shift_fit"] == "in_sample"
+
+
+def test_fit_with_out_of_fold_locations_groups_and_corrects_by_them():
+    # the correction is fitted with the out-of-fold locations (each object's from the half of F that did not see it),
+    # grouped by them too; rho does not depend on them
+    rng = np.random.default_rng(23)
+    xi = _latent_points(3000, seed=5)
+    mu, scale = np.log1p(rng.uniform(0.2, 1.2, 3000)), np.full(3000, 0.05)
+    z = _sample(_copula(xi, 0.4), xi, mu, scale, NU, n_draws=1, rng=rng)[0].astype(np.float64)
+    mu_oof = mu + rng.normal(0.0, 0.05, 3000)
+    edges = [0.0, 0.6, 3.0]
+    in_sample = _fit_copula(xi, mu, scale, NU, z, nz_shift_edges=edges)
+    oof = _fit_copula(xi, mu, scale, NU, z, nz_shift_edges=edges, nz_shift_mu=mu_oof)
+    assert oof["nz_shift_fit"] == "out_of_fold" and oof["rho"] == in_sample["rho"]
+    shift, err = _nz_shift(mu_oof, scale, NU, z, np.asarray(edges))
+    np.testing.assert_array_equal(oof["nz_shift"], shift)
+    np.testing.assert_array_equal(oof["nz_shift_err"], err)
+    assert not np.allclose(oof["nz_shift"], in_sample["nz_shift"])
 
 
 def test_sampling_shifts_the_same_draws_by_the_correction_of_each_group():
