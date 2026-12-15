@@ -10,6 +10,7 @@ from znn.models import (
     ToRedshift,
     _cross_fit_halves,
     _out_of_fold_location,
+    _out_of_fold_scale,
     _student_t_nll,
     build_model,
     load_model_file,
@@ -103,29 +104,33 @@ def test_student_t_nll_minimised_at_true_scale():
 def test_train_model_cross_fits_F_and_G(tmp_path, catalog, bands, feature_config):
     """
     F_A and F_B each train on half of the catalogue, with the other half as validation set (their early stopping), and
-    G on all of it (no validation set); F is their average.
+    so do G_A and G_B; F is the average of F_A and F_B, G of G_A and G_B.
     """
     tf.keras.utils.set_random_seed(0)
-    model, ((h_a, h_b), h_scale) = znn.train_model(
+    model, ((h_a, h_b), (h_ga, h_gb)) = znn.train_model(
         build_model, catalog, bands, "i", feature_config, EPOCHS=2, BATCH_SIZE=8, pretraining=None
     )
     F, G, nu = model
     assert nu == znn.DEFAULT_NU
     n = len(catalog)
-    for h, n_fit in ((h_a, n // 2), (h_b, n - n // 2), (h_scale, n)):
-        assert "loss" in h.history
+    for h, n_fit in ((h_a, n // 2), (h_b, n - n // 2), (h_ga, n // 2), (h_gb, n - n // 2)):
+        assert "loss" in h.history and "val_loss" in h.history
         assert h.params["steps"] == int(np.ceil(n_fit / 8))  # in batches of 8
-    assert "val_loss" in h_a.history and "val_loss" in h_b.history and "val_loss" not in h_scale.history
 
     X, _ = catalog_to_XY(catalog, bands, "i", feature_config)
     F_a, F_b = (layer for layer in F.layers if isinstance(layer, models.Model))
     assert isinstance(F_a.layers[-1], ToRedshift) and isinstance(F_b.layers[-1], ToRedshift)
     halves = 0.5 * (F_a.predict(X, verbose=0) + F_b.predict(X, verbose=0))
     np.testing.assert_allclose(F.predict(X, verbose=0), halves, rtol=1e-5)
+    G_a, G_b = (layer for layer in G.layers if isinstance(layer, models.Model))
+    assert (G_a.name, G_b.name) == ("G_A", "G_B")
+    np.testing.assert_allclose(G.predict(X, verbose=0),
+                               0.5 * (G_a.predict(X, verbose=0) + G_b.predict(X, verbose=0)), rtol=1e-5)
     assert np.all(np.isfinite(G.predict(X, verbose=0)))
-    # the copula's latents: F_A's, F_B's and G's, concatenated
+    # the copula's latents: F_A's, F_B's, G_A's and G_B's, concatenated
     np.testing.assert_allclose(znn.latent(model, X)[:, :64], znn.models._head_input(F_a, X), rtol=1e-6)
-    assert znn.latent(model, X).shape == (n, 3 * 64)
+    np.testing.assert_allclose(znn.latent(model, X)[:, 3 * 64:], znn.models._head_input(G_b, X), rtol=1e-6)
+    assert znn.latent(model, X).shape == (n, 4 * 64)
     save_model_file(tmp_path / "model.pkl", model, bands, "i", feature_config)
     loaded, _ = load_model_file(tmp_path / "model.pkl")
     np.testing.assert_allclose(loaded[0].predict(X, verbose=0), F.predict(X, verbose=0), rtol=1e-6)
@@ -134,8 +139,18 @@ def test_train_model_cross_fits_F_and_G(tmp_path, catalog, bands, feature_config
     expected = np.empty(n)
     expected[A] = np.log1p(F_b.predict(X[A], verbose=0).ravel())
     expected[B] = np.log1p(F_a.predict(X[B], verbose=0).ravel())
+    expected_scale = np.empty(n)
+    expected_scale[A] = np.exp(0.5 * G_b.predict(X[A], verbose=0).ravel())
+    expected_scale[B] = np.exp(0.5 * G_a.predict(X[B], verbose=0).ravel())
+    np.testing.assert_allclose(loaded[1].predict(X, verbose=0), G.predict(X, verbose=0), rtol=1e-6)
     for m in (model, loaded):
         np.testing.assert_allclose(_out_of_fold_location(m, X), expected, rtol=1e-5)
+        np.testing.assert_allclose(_out_of_fold_scale(m, X), np.maximum(expected_scale, 1e-3), rtol=1e-5)
+
+    # a G alone around the cross-fitted F (as when retraining G for another nu), from F's residuals
+    G_alone, _ = znn.models.train_scale_model(build_model, X, catalog["redshift"].to_numpy(), loaded[0], EPOCHS=1,
+                                              BATCH_SIZE=8)
+    assert np.all(np.isfinite(G_alone.predict(X, verbose=0)))
 
     # a trained model as pretraining: F_A and F_B start from its F_A
     tf.keras.utils.set_random_seed(1)
@@ -157,6 +172,25 @@ def test_train_mean_model_stops_on_the_validation_loss_and_keeps_its_best_epoch(
     to_z = F.layers[-1]
     pred = models.Model(F.inputs[0], to_z.input).predict(X_val, verbose=0).ravel()
     best = np.mean((pred - (np.log1p(Y_val) - to_z.mean) / to_z.std) ** 2)
+    assert best == pytest.approx(val.min(), rel=1e-3)  # the restored weights: those of the lowest validation loss
+
+
+def test_train_scale_model_stops_on_the_validation_loss_and_keeps_its_best_epoch(feature_config):
+    """With a validation set, G is the network of the epoch of lowest validation loss, not of the last epoch."""
+    from znn.models import train_scale_model
+
+    rng = np.random.default_rng(6)
+    n, n_bins, nu = 64, feature_config["n_bins"], 5.0
+    F = _make_model(n_bins)[0]
+    X = rng.normal(size=(n, n_bins, 3)).astype(np.float32)
+    std = F.layers[-1].std
+    R = std * rng.standard_t(nu, n)  # residuals unrelated to X: G can only memorize them, and the validation loss rises
+    X_val, R_val = rng.normal(size=(32, n_bins, 3)).astype(np.float32), std * rng.standard_t(nu, 32)
+    tf.keras.utils.set_random_seed(0)
+    G, h = train_scale_model(build_model, X, None, F, nu, EPOCHS=12, BATCH_SIZE=16, R=R, validation=(X_val, R_val))
+    val = np.asarray(h.history["val_loss"])
+    log_scale2 = G.predict(X_val, verbose=0).ravel() - np.log(std**2)  # in F's standardised units, as G trains
+    best = _student_t_nll(nu)(tf.constant(R_val / std, tf.float32), tf.constant(log_scale2, tf.float32)).numpy()
     assert best == pytest.approx(val.min(), rel=1e-3)  # the restored weights: those of the lowest validation loss
 
 
@@ -226,3 +260,16 @@ def test_out_of_fold_location_takes_each_object_from_the_half_that_did_not_see_i
 def test_out_of_fold_location_is_none_for_a_single_network():
     F, G, nu = _make_model(8)
     assert _out_of_fold_location((F, G, nu), np.zeros((5, 8, 3), np.float32)) is None
+    assert _out_of_fold_scale((F, G, nu), np.zeros((5, 8, 3), np.float32)) is None
+
+
+def test_out_of_fold_scale_takes_each_object_from_the_half_that_did_not_see_it():
+    n, shape = 101, (8, 3)
+    G_A, G_B = _constant_net(shape, np.log(0.1**2), "G_A"), _constant_net(shape, np.log(0.3**2), "G_B")
+    inputs = layers.Input(shape)
+    G = models.Model(inputs, layers.Average()([G_B(inputs), G_A(inputs)]))  # found by name, not by order
+    X = np.random.default_rng(0).normal(size=(n, *shape)).astype(np.float32)
+    scale = _out_of_fold_scale((None, G, 5.0), X)
+    A, B = _cross_fit_halves(n)
+    np.testing.assert_allclose(scale[A], 0.3, rtol=1e-5)  # G_B's: G_B was trained on B
+    np.testing.assert_allclose(scale[B], 0.1, rtol=1e-5)  # G_A's
