@@ -106,8 +106,7 @@ def _callbacks(monitor="loss"):
 
 def _first(F):
     """A single network of F: F itself, or F_A if F is the average of F_A and F_B (see _train_model)."""
-    halves = [layer for layer in F.layers if isinstance(layer, models.Model)]
-    return halves[0] if halves else F
+    return _networks(F)[0]
 
 
 def _start(pretraining):
@@ -176,30 +175,42 @@ def _student_t_nll(nu):
     return loss
 
 
-def train_scale_model(build_model_func, X, Y, mean_model, nu=DEFAULT_NU, EPOCHS=100, BATCH_SIZE=256, R=None):
+def train_scale_model(build_model_func, X, Y, mean_model, nu=DEFAULT_NU, EPOCHS=100, BATCH_SIZE=256, R=None,
+                      validation=None):
     """
     Train G, the network predicting the spread of F's residuals, with F (mean_model) fixed: G learns the log squared
-    scale of a Student-t with nu degrees of freedom around F's prediction, by its negative log-likelihood. G is a new
-    instance of build_model_func, from scratch, trained on all the objects given (early stopping on the training
-    loss). Returns (G, history).
+    scale of a Student-t with nu degrees of freedom around F's prediction, by its negative log-likelihood, on all the
+    objects given. Returns (G, history).
 
-    G is trained in the standardised log(1 + z) of F; a fixed offset appended to the trained network puts its output
-    in log(1 + z). R: F's residuals, in its training units (log(1 + z) / its ToRedshift std); by default those of
-    mean_model on X.
+    R: the residuals G learns, log(1 + Y) minus F's prediction, in log(1 + z); by default those of mean_model on X (Y
+    is then only used for them). validation: (X_val, R_val), objects G is not trained on and their residuals, in
+    log(1 + z): early stopping and learning-rate reduction then follow the loss on them, and G is the network of the
+    epoch where it was lowest (on its training objects, G learns to predict their residuals rather than their spread,
+    and its scales shrink). By default they follow the training loss.
+
+    The residuals are standardised with F's ToRedshift std (F_A's for a cross-fitted F), as F standardises its
+    target; a fixed offset appended to the trained network puts its output, the log squared scale, back in
+    log(1 + z). G always starts from scratch: a new instance of build_model_func.
     """
-    to_z = mean_model.layers[-1]
+    tf.keras.backend.clear_session()
+
+    to_z = _first(mean_model).layers[-1]
     if R is None:
-        T_pred = models.Model(mean_model.inputs[0], to_z.input).predict(X, batch_size=4096, verbose=0).ravel()
-        R = (np.log1p(Y) - to_z.mean) / to_z.std - T_pred
+        R = np.log1p(Y) - np.log1p(mean_model.predict(X, batch_size=4096, verbose=0).ravel())
+
+    if validation is not None:
+        X_val, R_val = validation
+        validation = (X_val, np.asarray(R_val) / to_z.std)  # standardised as the training target
 
     model = build_model_func(input_shape=X.shape[1:])
     model.compile(optimizer=tf.keras.optimizers.Adam(1e-3), loss=_student_t_nll(nu))
     history = model.fit(
         X,
-        R,
+        np.asarray(R) / to_z.std,
         epochs=EPOCHS,
         batch_size=BATCH_SIZE,
-        callbacks=_callbacks(),
+        validation_data=validation,
+        callbacks=_callbacks("loss" if validation is None else "val_loss"),
         verbose=2,
     )
     # a new (uncompiled) model, so its architecture (save_model_file) does not refer to the custom loss
@@ -213,13 +224,53 @@ def _cross_fit_halves(n):
     return np.sort(perm[: n // 2]), np.sort(perm[n // 2 :])
 
 
-def _mean_halves(mean_model):
-    """F_A and F_B of a cross-fitted F (the average of the two), or None for an F that is a single network."""
-    halves = [layer for layer in mean_model.layers if isinstance(layer, models.Model)]
+def _networks(net):
+    """The networks of F or G: its two halves if it is cross-fitted (the average of the two), else [net]."""
+    return [layer for layer in net.layers if isinstance(layer, models.Model)] or [net]
+
+
+def _halves(net, name):
+    """
+    The halves (name_A, name_B) of a cross-fitted F or G (name "F" or "G"), by their names, else in their order; None
+    for a single network.
+    """
+    halves = _networks(net)
     if len(halves) != 2:
         return None
     by_name = {layer.name: layer for layer in halves}
-    return (by_name["F_A"], by_name["F_B"]) if set(by_name) == {"F_A", "F_B"} else tuple(halves)
+    names = (name + "_A", name + "_B")
+    return tuple(by_name[k] for k in names) if set(by_name) == set(names) else tuple(halves)
+
+
+def _mean_halves(mean_model):
+    """F_A and F_B of a cross-fitted F (the average of the two), or None for an F that is a single network."""
+    return _halves(mean_model, "F")
+
+
+def _out_of_fold(halves, X, transform):
+    """transform of the halves' outputs on each object of the training set X from the half that did not see it."""
+    values = np.empty(len(X))
+    for net, out in zip(halves, _cross_fit_halves(len(X))[::-1]):  # the A network on B, the B network on A
+        values[out] = transform(net.predict(X[out], batch_size=4096, verbose=0).ravel())
+    return values
+
+
+def _cross_fit(name, train_half, halves):
+    """
+    The two halves of F or G (name "F" or "G"), trained by cross-fitting: train_half(fit, out) trains a network on the
+    objects fit, with the objects out as its validation set, and returns (network, history); name_A is trained on
+    half A of halves with B as validation set, name_B the other way round.
+
+    Returns (the average of the two, (name_A, name_B), (name_A's history, name_B's history)).
+    """
+    nets, histories = [], []
+    for k, (fit, out) in enumerate([halves, halves[::-1]]):
+        net, history = train_half(fit, out)
+        # distinct names: the trainers' clear_session restarts Keras's naming
+        nets.append(models.Model(net.inputs[0], net.outputs[0], name=f"{name}_{'AB'[k]}"))
+        histories.append(history)
+    inputs = nets[0].inputs[0]
+    return models.Model(inputs, layers.Average()([net(inputs) for net in nets])), tuple(nets), tuple(histories)
 
 
 def _out_of_fold_location(model, X):
@@ -228,12 +279,20 @@ def _out_of_fold_location(model, X):
     from the half of F that did not see it: F_B's on half A, F_A's on half B. None for an F that is a single network.
     """
     F_halves = _mean_halves(model[0])
-    if F_halves is None:
+    return None if F_halves is None else _out_of_fold(F_halves, X, np.log1p)
+
+
+def _out_of_fold_scale(model, X, min_scale=1e-3):
+    """
+    G's scale, in log(1 + z) (floored at min_scale), of each object of the training set X (in the order train_model
+    was given it) from the half of G that did not see it: G_B's on half A, G_A's on half B (with
+    _out_of_fold_location, the p(z) of the half-model (F_B, G_B) or (F_A, G_A) that did not see the object). None for
+    a G that is a single network.
+    """
+    G_halves = _halves(model[1], "G")
+    if G_halves is None:
         return None
-    mu = np.empty(len(X))
-    for F_k, out in zip(F_halves, _cross_fit_halves(len(X))[::-1]):  # F_A on B, F_B on A
-        mu[out] = np.log1p(F_k.predict(X[out], batch_size=4096, verbose=0).ravel())
-    return mu
+    return _out_of_fold(G_halves, X, lambda log_scale2: np.maximum(np.exp(0.5 * log_scale2), min_scale))
 
 
 def _train_model(
@@ -248,30 +307,30 @@ def _train_model(
     """
     Train the model on features X and redshifts Y, by cross-fitting, so that G learns the errors of F on objects F
     has not seen: the objects are split into two random halves A and B, F_A is trained on A and F_B on B
-    (train_mean_model, from pretraining), and G on all the objects (train_scale_model, from scratch), each with the
-    residual of the F that did not see it. F is the average of F_A and F_B. Each half is the validation set of the
-    other: F_A stops early where its loss on B is lowest, and F_B on A (B then chooses F_A's last epoch, a single
-    number fitted on half the objects: the residuals G learns are as good as unseen).
+    (train_mean_model, from pretraining), then G_A on A and G_B on B (train_scale_model, from scratch), with the
+    residuals of the F that did not see them: G_A learns F_B's residuals on A, G_B F_A's on B. F is the average of
+    F_A and F_B, G of G_A and G_B (of their log squared scales). Each half is the validation set of the other: F_A
+    stops early where its loss on B is lowest, and F_B on A (B then chooses F_A's last epoch, a single number fitted
+    on half the objects: the residuals G learns are as good as unseen); G_A stops where its loss on F_A's residuals
+    on B is lowest, and G_B on F_B's on A.
 
-    Returns ((F, G, nu), ((F_A's history, F_B's history), G's history)).
+    Returns ((F, G, nu), ((F_A's history, F_B's history), (G_A's history, G_B's history))).
     """
-    n = len(Y)
-    halves = _cross_fit_halves(n)
-    F_halves, mean_histories, R = [], [], np.empty(n)
-    for k, (fit, out) in enumerate([halves, halves[::-1]]):
-        F_k, history = train_mean_model(build_model_func, X[fit], Y[fit], EPOCHS, BATCH_SIZE, pretraining,
-                                        validation=(X[out], Y[out]))
-        # distinct names: train_mean_model's clear_session restarts Keras's naming
-        F_halves.append(models.Model(F_k.inputs[0], F_k.outputs[0], name="F_" + "AB"[k]))
-        mean_histories.append(history)
-        R[out] = np.log1p(Y[out]) - np.log1p(F_k.predict(X[out], batch_size=4096, verbose=0).ravel())
-    R /= F_halves[0].layers[-1].std  # in F_A's training units, as train_scale_model expects
-    scale_model, scale_history = train_scale_model(
-        build_model_func, X, Y, F_halves[0], nu, EPOCHS, BATCH_SIZE, R=R
+    halves = _cross_fit_halves(len(Y))
+    mean_model, _, mean_histories = _cross_fit(
+        "F",
+        lambda fit, out: train_mean_model(build_model_func, X[fit], Y[fit], EPOCHS, BATCH_SIZE, pretraining,
+                                          validation=(X[out], Y[out])),
+        halves,
     )
-    inputs = F_halves[0].inputs[0]
-    mean_model = models.Model(inputs, layers.Average()([F(inputs) for F in F_halves]))
-    return (mean_model, scale_model, float(nu)), (tuple(mean_histories), scale_history)
+    R = np.log1p(Y) - _out_of_fold_location((mean_model, None, nu), X)  # each from the F that did not see it
+    scale_model, _, scale_histories = _cross_fit(
+        "G",
+        lambda fit, out: train_scale_model(build_model_func, X[fit], Y[fit], mean_model, nu, EPOCHS, BATCH_SIZE,
+                                           R=R[fit], validation=(X[out], R[out])),
+        halves,
+    )
+    return (mean_model, scale_model, float(nu)), (mean_histories, scale_histories)
 
 
 def train_model(
@@ -291,7 +350,8 @@ def train_model(
     Train the model on a catalogue: its features (catalog_to_XY, on the photometry as given; the photometric errors
     are not used), then F and G (see the top of this module), by cross-fitting on two halves of the catalogue (see
     _train_model): G learns the errors of F on objects F has not seen. Early stopping and learning-rate reduction
-    follow the loss on the other half for F_A and F_B, and the training loss for G. The copula of the model (fit_copula) is then fitted on the same training set.
+    follow the loss on the other half, for each half of F and of G. The copula of the model (fit_copula) is then
+    fitted on the same training set.
 
     df: the training catalogue (see znn.io.read_catalog).
     bands, ref_band, config, filter_curves: feature settings, as for catalog_to_XY.
@@ -300,7 +360,7 @@ def train_model(
     pretraining: what F starts from: "popcosmos" (default, shipped with znn; needs the default feature config), the
         path of a .keras file, a trained model (its F), or None (from scratch). G always starts from scratch.
 
-    Returns ((F, G, nu), ((F_A's history, F_B's history), G's history)).
+    Returns ((F, G, nu), ((F_A's history, F_B's history), (G_A's history, G_B's history))).
     """
     X, Y_catalog = catalog_to_XY(df, bands, ref_band, config, filter_curves=filter_curves)
     Y = Y_catalog if Y is None else np.asarray(Y)
@@ -323,16 +383,15 @@ def _head_input(net, X):
 
 def latent(model, X):
     """
-    The latent representation of features X the copula works in: the inputs of the last Dense layers of F_A, F_B and
-    G, concatenated, shape (N, n_units) (F alone in place of F_A and F_B for a model whose F is a single network). Units
-    that are always zero (dead ReLUs) are included.
+    The latent representation of features X the copula works in: the inputs of the last Dense layers of F_A, F_B, G_A
+    and G_B, concatenated, shape (N, n_units) (F or G alone in place of its halves for a model where it is a single
+    network). Units that are always zero (dead ReLUs) are included.
 
     Two networks trained apart weight their weak directions differently, and the copula's PCA whitening gives those as
-    much weight as the strong ones; concatenating the three averages part of that noise out of the similarity of two
-    objects (on held-out sets, n(z) chi2/dof about 10% lower than with F_A's latents alone).
+    much weight as the strong ones; concatenating them averages part of that noise out of the similarity of two
+    objects (on held-out sets, n(z) chi2/dof about 10% lower with F_A, F_B and G than with F_A's latents alone).
     """
-    F_halves = [layer for layer in model[0].layers if isinstance(layer, models.Model)] or [model[0]]
-    return np.hstack([_head_input(net, X) for net in F_halves + [model[1]]])
+    return np.hstack([_head_input(net, X) for net in _networks(model[0]) + _networks(model[1])])
 
 
 def _predict(model, X, ids=None, zmax=DEFAULT_ZMAX, min_scale=1e-3):
