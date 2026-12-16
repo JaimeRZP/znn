@@ -19,19 +19,16 @@ from znn.copula import (
     _cos_theta,
     _fit_copula,
     _fit_rho,
-    _grid_mean,
     _neg_log_likelihood,
-    _nz_shift,
     _pca_basis,
     _pca_projection,
     _sample,
     _sample_g,
-    _shift_group,
     fit_copula,
     sample_redshifts,
 )
 from znn.models import ToRedshift, build_model
-from znn.qp_output import DEFAULT_ZMAX, _mean_std, _ppf, pz_cdf, pz_ppf
+from znn.qp_output import DEFAULT_ZMAX, _ppf, pz_cdf, pz_ppf
 
 NU = 5.0
 # (median z, scale in log(1 + z)): narrow and wide, mid-range and close to each edge, so truncation matters
@@ -317,96 +314,3 @@ def test_sampling_refuses_a_spatial_term_or_other_latents():
         _sample(dict(cop, clustering=dict(rho=0.1)), xi, mu, scale, 5.0, 2, rng)
     with pytest.raises(ValueError, match="latents of 16 units"):
         _sample(cop, np.hstack([xi, xi]), mu, scale, 5.0, 2, rng)
-
-
-# --- n(z) mean correction (nz_shift_edges) ------------------------------------------------------------------------
-
-
-def _shift_copula(xi, rho, edges, shift, err):
-    return _copula(xi, rho) | dict(nz_shift_edges=np.asarray(edges, float), nz_shift=np.asarray(shift, float),
-                                   nz_shift_err=np.asarray(err, float))
-
-
-def test_shift_groups_by_f_prediction_with_outer_groups_beyond_the_edges():
-    groups = _shift_group(np.log1p(np.array([0.0, 0.2, 0.49, 0.51, 2.9])), [0.1, 0.5, 1.0])
-    np.testing.assert_array_equal(groups, [0, 0, 0, 1, 1])
-
-
-def test_grid_mean_matches_the_exact_mean_of_the_truncated_pz():
-    rng = np.random.default_rng(23)
-    n = 4000
-    mu, scale = np.log1p(rng.uniform(0.0, 2.9, n)), np.exp(rng.uniform(np.log(0.01), np.log(0.5), n))
-    exact = _mean_std(mu, scale, NU, DEFAULT_ZMAX)[0]
-    approx = _grid_mean(mu, scale, NU, DEFAULT_ZMAX, chunk=1000)  # chunks of another size: the same means
-    assert np.max(np.abs(approx - exact)) < 5e-4
-    assert abs(np.mean(approx - exact)) < 1e-5
-
-
-def test_nz_shift_recovers_the_offset_of_each_group():
-    rng = np.random.default_rng(21)
-    n = 30_000
-    mu, scale = np.log1p(rng.uniform(0.1, 1.5, n)), np.full(n, 0.05)
-    edges = np.array([0.0, 0.5, 1.0, 3.0])
-    offsets = np.array([0.03, -0.02, 0.0])
-    z = pz_ppf(rng.uniform(size=n), mu, scale, NU) + offsets[_shift_group(mu, edges)]
-    shift, err = _nz_shift(mu, scale, NU, z, edges)
-    assert np.all(err > 0) and np.all(err < 0.005)
-    assert np.all(np.abs(shift - offsets) < 4 * err)
-
-
-def test_fit_with_shift_edges_keeps_rho_and_stores_the_correction():
-    rng = np.random.default_rng(22)
-    xi = _latent_points(3000, seed=3)
-    mu, scale = np.log1p(rng.uniform(0.2, 1.2, 3000)), np.full(3000, 0.05)
-    z = _sample(_copula(xi, 0.4), xi, mu, scale, NU, n_draws=1, rng=rng)[0].astype(np.float64) + 0.01
-    plain = _fit_copula(xi, mu, scale, NU, z)
-    shifted = _fit_copula(xi, mu, scale, NU, z, nz_shift_edges=[0.0, 0.6, 3.0])
-    assert shifted["rho"] == plain["rho"] and "nz_shift" not in plain
-    np.testing.assert_array_equal(shifted["nz_shift_edges"], [0.0, 0.6, 3.0])
-    assert shifted["nz_shift"].shape == shifted["nz_shift_err"].shape == (2,)
-    assert shifted["nz_shift_fit"] == "in_sample"
-
-
-def test_fit_with_out_of_fold_locations_groups_and_corrects_by_them():
-    # the correction is fitted with the out-of-fold locations (each object's from the half of F that did not see it),
-    # grouped by them too; rho does not depend on them
-    rng = np.random.default_rng(23)
-    xi = _latent_points(3000, seed=5)
-    mu, scale = np.log1p(rng.uniform(0.2, 1.2, 3000)), np.full(3000, 0.05)
-    z = _sample(_copula(xi, 0.4), xi, mu, scale, NU, n_draws=1, rng=rng)[0].astype(np.float64)
-    mu_oof = mu + rng.normal(0.0, 0.05, 3000)
-    edges = [0.0, 0.6, 3.0]
-    in_sample = _fit_copula(xi, mu, scale, NU, z, nz_shift_edges=edges)
-    oof = _fit_copula(xi, mu, scale, NU, z, nz_shift_edges=edges, nz_shift_mu=mu_oof)
-    assert oof["nz_shift_fit"] == "out_of_fold" and oof["rho"] == in_sample["rho"]
-    shift, err = _nz_shift(mu_oof, scale, NU, z, np.asarray(edges))
-    np.testing.assert_array_equal(oof["nz_shift"], shift)
-    np.testing.assert_array_equal(oof["nz_shift_err"], err)
-    assert not np.allclose(oof["nz_shift"], in_sample["nz_shift"])
-
-
-def test_sampling_shifts_the_same_draws_by_the_correction_of_each_group():
-    xi = _latent_points(200, seed=4)
-    mu, scale = np.log1p(np.linspace(0.6, 1.4, 200)), np.full(200, 0.02)
-    edges = [0.0, 1.0, 3.0]
-    base = _sample(_copula(xi, 0.3), xi, mu, scale, NU, n_draws=50, rng=np.random.default_rng(5))
-    shifted = _sample(_shift_copula(xi, 0.3, edges, [0.1, -0.2], [0.0, 0.0]), xi, mu, scale, NU, n_draws=50,
-                      rng=np.random.default_rng(5))
-    expected = base + np.array([0.1, -0.2])[_shift_group(mu, edges)]
-    np.testing.assert_allclose(shifted, np.clip(expected, 0.0, DEFAULT_ZMAX), atol=1e-6)
-
-
-def test_shift_scatter_is_common_to_a_group_in_a_draw_and_does_not_depend_on_chunk():
-    xi = _latent_points(103, seed=6)
-    mu, scale = np.log1p(np.linspace(0.6, 1.4, 103)), np.full(103, 0.02)
-    edges, err = [0.0, 1.0, 3.0], [0.01, 0.03]
-    cop = _shift_copula(xi, 0.3, edges, [0.0, 0.0], err)
-    a = _sample(cop, xi, mu, scale, NU, n_draws=4000, rng=np.random.default_rng(7), chunk=10)
-    b = _sample(cop, xi, mu, scale, NU, n_draws=4000, rng=np.random.default_rng(7), chunk=10_000)
-    np.testing.assert_array_equal(a, b)
-    base = _sample(_copula(xi, 0.3), xi, mu, scale, NU, n_draws=4000, rng=np.random.default_rng(7))
-    group = _shift_group(mu, edges)
-    for k in range(2):
-        d = (a - base)[:, group == k]
-        np.testing.assert_allclose(d.std(axis=1), 0.0, atol=1e-6)  # one offset per draw for the whole group
-        assert abs(d[:, 0].std() / err[k] - 1) < 0.05
