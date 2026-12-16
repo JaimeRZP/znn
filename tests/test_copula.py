@@ -332,17 +332,6 @@ def test_fit_copula_fits_a_cross_fitted_model_out_of_fold(monkeypatch, catalog, 
     assert not np.allclose(seen["mu"], mu_in) and not np.allclose(seen["scale"], scale_in)  # a real difference
 
 
-def test_fit_copula_refuses_a_model_that_is_not_cross_fitted(catalog, bands, feature_config):
-    """F and G single networks (a model trained before they were cross-fitted): no out-of-fold p(z), so no fit."""
-    tf.keras.utils.set_random_seed(0)
-    n_bins = feature_config["n_bins"]
-    base = build_model(input_shape=(n_bins, 3))
-    F = models.Model(base.inputs[0], ToRedshift(0.5, 0.3)(base.outputs[0]))
-    G = build_model(input_shape=(n_bins, 3))
-    with pytest.raises(ValueError, match="not cross-fitted"):
-        fit_copula((F, G, NU), catalog, bands, "i", feature_config)
-
-
 def test_fit_copula_needs_redshifts(catalog, bands, feature_config):
     model = _make_model(feature_config["n_bins"])
     with pytest.raises(ValueError, match="reference redshifts"):

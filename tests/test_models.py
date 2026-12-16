@@ -257,14 +257,6 @@ def test_out_of_fold_location_takes_each_object_from_the_half_that_did_not_see_i
     np.testing.assert_allclose(mu[B], np.log1p(0.2), rtol=1e-6)  # F_A's
 
 
-def test_out_of_fold_and_latent_refuse_a_network_that_is_not_cross_fitted():
-    model = _make_model(8)
-    X = np.zeros((5, 8, 3), np.float32)
-    for f in (_out_of_fold_location, _out_of_fold_scale, znn.latent):
-        with pytest.raises(ValueError, match="not cross-fitted"):
-            f(model, X)
-
-
 def test_out_of_fold_scale_takes_each_object_from_the_half_that_did_not_see_it():
     n, shape = 101, (8, 3)
     G_A, G_B = _constant_net(shape, np.log(0.1**2), "G_A"), _constant_net(shape, np.log(0.3**2), "G_B")

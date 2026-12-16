@@ -153,8 +153,7 @@ def fit_copula(model, df, bands, ref_band, config=DEFAULT_FEATURE_CONFIG, filter
     The PIT (and n(z) bin) of each object is taken from the half-model that was not trained on it: F_B and G_B on
     half A, F_A and G_A on half B (models._out_of_fold_location and _out_of_fold_scale), so rho is fitted on p(z)s of
     unseen objects, as the test objects are. The halves are found from the objects' positions, so df must be the
-    training catalogue in train_model's order, and F and G must be cross-fitted (ValueError otherwise). The latents
-    are the whole model's (latent), as at sampling.
+    training catalogue in train_model's order. The latents are the whole model's (latent), as at sampling.
 
     Returns the copula as a dict (see the top of the module).
     """

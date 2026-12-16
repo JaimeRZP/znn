@@ -231,12 +231,9 @@ def _networks(net):
 
 def _halves(net, name):
     """
-    The halves (name_A, name_B) of a cross-fitted F or G (name "F" or "G"), by their names, else in their order.
-    Raises ValueError for a network that is not cross-fitted (a model trained before F and G were).
+    The halves (name_A, name_B) of F or G (name "F" or "G"), by their names, else in their order.
     """
     halves = _networks(net)
-    if len(halves) != 2:
-        raise ValueError(f"{name} is not cross-fitted (the average of {name}_A and {name}_B, as train_model trains it)")
     by_name = {layer.name: layer for layer in halves}
     names = (name + "_A", name + "_B")
     return tuple(by_name[k] for k in names) if set(by_name) == set(names) else tuple(halves)
