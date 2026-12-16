@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 import tensorflow as tf
 from scipy import stats
-from tensorflow.keras import models
+from tensorflow.keras import layers, models
 
 from scipy.optimize import minimize_scalar
 
@@ -27,7 +27,8 @@ from znn.copula import (
     fit_copula,
     sample_redshifts,
 )
-from znn.models import ToRedshift, build_model
+import znn.copula
+from znn.models import ToRedshift, _location_scale, _out_of_fold_location, _out_of_fold_scale, build_model, latent
 from znn.qp_output import DEFAULT_ZMAX, _ppf, pz_cdf, pz_ppf
 
 NU = 5.0
@@ -293,6 +294,69 @@ def test_fit_and_sample_on_a_catalogue(catalog, bands, feature_config):
     assert draws.shape == (7, len(catalog)) and np.all((draws >= 0) & (draws <= DEFAULT_ZMAX))
     again = sample_redshifts(model, cop, catalog, bands, "i", feature_config, n_draws=7, rng=0, chunk=3)
     np.testing.assert_array_equal(draws, again)
+
+
+def _make_cross_fitted_model(n_bins, seed=0):
+    """An untrained cross-fitted (F, G, nu), laid out as train_model returns it: F the average of F_A and F_B, G of
+    G_A and G_B, with different weights in each half."""
+    tf.keras.utils.set_random_seed(seed)
+    inputs = layers.Input((n_bins, 3))
+    F_halves, G_halves = [], []
+    for k, (mean, std) in zip("AB", [(0.4, 0.3), (0.6, 0.3)]):
+        base = build_model(input_shape=(n_bins, 3))
+        F_halves.append(models.Model(base.inputs[0], ToRedshift(mean, std)(base.outputs[0]), name=f"F_{k}"))
+        G = build_model(input_shape=(n_bins, 3))
+        G_halves.append(models.Model(G.inputs[0], G.outputs[0], name=f"G_{k}"))
+    F = models.Model(inputs, layers.Average()([net(inputs) for net in F_halves]))
+    G = models.Model(inputs, layers.Average()([net(inputs) for net in G_halves]))
+    return F, G, NU
+
+
+def _fit_inputs(monkeypatch):
+    """Record the p(z) parameters fit_copula passes to _fit_copula."""
+    seen = {}
+    fit = znn.copula._fit_copula
+
+    def spy(xi, mu, scale, *args, **kwargs):
+        seen.update(xi=xi, mu=mu, scale=scale)
+        return fit(xi, mu, scale, *args, **kwargs)
+
+    monkeypatch.setattr(znn.copula, "_fit_copula", spy)
+    return seen
+
+
+def test_fit_copula_fits_a_cross_fitted_model_out_of_fold(monkeypatch, catalog, bands, feature_config):
+    """On a cross-fitted model, each training object's PIT comes from the half-model that did not see it (F_B and
+    G_B on half A, F_A and G_A on half B); the latents are the whole model's, as at sampling."""
+    model = _make_cross_fitted_model(feature_config["n_bins"])
+    X, _ = znn.copula.catalog_to_XY(catalog, bands, "i", feature_config)
+    seen = _fit_inputs(monkeypatch)
+
+    cop = fit_copula(model, catalog, bands, "i", feature_config, outlier=np.inf)
+    assert cop["fit"] == "out_of_fold"
+    np.testing.assert_allclose(seen["mu"], _out_of_fold_location(model, X), rtol=1e-6)
+    np.testing.assert_allclose(seen["scale"], _out_of_fold_scale(model, X), rtol=1e-6)
+    np.testing.assert_allclose(seen["xi"], latent(model, X), rtol=1e-6)
+    mu_in, scale_in = _location_scale(model, X)
+    assert not np.allclose(seen["mu"], mu_in) and not np.allclose(seen["scale"], scale_in)  # a real difference
+
+    cop = fit_copula(model, catalog, bands, "i", feature_config, outlier=np.inf, out_of_fold=False)
+    assert cop["fit"] == "in_sample"
+    np.testing.assert_allclose(seen["mu"], mu_in, rtol=1e-6)
+    np.testing.assert_allclose(seen["scale"], scale_in, rtol=1e-6)
+
+
+def test_fit_copula_uses_a_single_network_as_it_is(monkeypatch, catalog, bands, feature_config):
+    """A model whose F and G are single networks has no out-of-fold p(z): the fit is in sample either way."""
+    model = _make_model(feature_config["n_bins"])
+    X, _ = znn.copula.catalog_to_XY(catalog, bands, "i", feature_config)
+    seen = _fit_inputs(monkeypatch)
+    mu_in, scale_in = _location_scale(model, X)
+    for out_of_fold in (True, False):
+        cop = fit_copula(model, catalog, bands, "i", feature_config, outlier=np.inf, out_of_fold=out_of_fold)
+        assert cop["fit"] == "in_sample"
+        np.testing.assert_allclose(seen["mu"], mu_in, rtol=1e-6)
+        np.testing.assert_allclose(seen["scale"], scale_in, rtol=1e-6)
 
 
 def test_fit_copula_needs_redshifts(catalog, bands, feature_config):
