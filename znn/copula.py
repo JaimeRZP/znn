@@ -22,8 +22,6 @@ _EIG_FLOOR = 1e-12
 #   n_fit      number of objects rho was fitted on (outliers excluded)
 #   n_bins     number of n(z) bins with at least one of them
 #   pit_std    standard deviation of the u_j of the fit sample (divided out before the fit)
-#   fit        "out_of_fold": each object's p(z) from the half-model, F_B and G_B or F_A and G_A, that did not see it
-#              (a cross-fitted model on its training set); "in_sample": from the model itself
 
 def _pca_basis(xi):
     """Units active on the training set, their mean <xi> and Lambda^-1/2 V^T (Eq. pca), from training latents xi."""
@@ -141,7 +139,7 @@ def _fit_copula(xi, mu, scale, nu, z_ref, outlier=4.0, bins=DEFAULT_NZ_BINS, zma
 
 
 def fit_copula(model, df, bands, ref_band, config=DEFAULT_FEATURE_CONFIG, filter_curves=None, Y=None, outlier=4.0,
-               bins=DEFAULT_NZ_BINS, zmax=DEFAULT_ZMAX, out_of_fold=True):
+               bins=DEFAULT_NZ_BINS, zmax=DEFAULT_ZMAX):
     """
     Fit the copula of a trained model (F, H, nu) on its training set: the same labelled catalogue (and reference
     redshifts Y) that train_model was given, in the same order (see the top of the module).
@@ -151,12 +149,12 @@ def fit_copula(model, df, bands, ref_band, config=DEFAULT_FEATURE_CONFIG, filter
     Y: reference redshifts, in the order of df; by default its "redshift" column.
     outlier: objects whose PIT normal score exceeds this in absolute value are left out of the fit.
     bins: edges of the n(z) bins the objects are grouped in, by the mode of their p(z).
-    out_of_fold: for a cross-fitted model, the PIT (and n(z) bin) of each object is taken from the half-model that did
-        not see it: F_B and G_B on half A, F_A and G_A on half B (models._out_of_fold_location and _out_of_fold_scale),
-        so rho is fitted on p(z)s of unseen objects, as the test objects are; a network that is not cross-fitted (F or
-        G) is used as it is. The halves are found from the objects' positions, so df must be the training catalogue,
-        in train_model's order: for another catalogue, pass out_of_fold=False (every p(z) from the model itself).
-        The latents are the model's own either way (latent), as at sampling.
+
+    The PIT (and n(z) bin) of each object is taken from the half-model that was not trained on it: F_B and G_B on
+    half A, F_A and G_A on half B (models._out_of_fold_location and _out_of_fold_scale), so rho is fitted on p(z)s of
+    unseen objects, as the test objects are. The halves are found from the objects' positions, so df must be the
+    training catalogue in train_model's order, and F and G must be cross-fitted (ValueError otherwise). The latents
+    are the whole model's (latent), as at sampling.
 
     Returns the copula as a dict (see the top of the module).
     """
@@ -165,19 +163,8 @@ def fit_copula(model, df, bands, ref_band, config=DEFAULT_FEATURE_CONFIG, filter
     if z_ref is None:
         raise ValueError("fit_copula needs reference redshifts: a 'redshift' column in df, or Y")
     z_ref = np.asarray(z_ref, dtype=np.float64)
-    mu, scale = _location_scale(model, X)
-    fit = "in_sample"
-    if out_of_fold:
-        mu_oof, scale_oof = _out_of_fold_location(model, X), _out_of_fold_scale(model, X)
-        if mu_oof is not None:
-            mu = mu_oof
-        if scale_oof is not None:
-            scale = scale_oof
-        if mu_oof is not None or scale_oof is not None:
-            fit = "out_of_fold"
-    copula = _fit_copula(latent(model, X), mu, scale, model[2], z_ref, outlier, bins, zmax)
-    copula["fit"] = fit
-    return copula
+    mu, scale = _out_of_fold_location(model, X), _out_of_fold_scale(model, X)
+    return _fit_copula(latent(model, X), mu, scale, model[2], z_ref, outlier, bins, zmax)
 
 
 def _sample(copula, xi, mu, scale, nu, n_draws, rng, rho=None, chunk=50_000, zmax=DEFAULT_ZMAX):

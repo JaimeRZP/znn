@@ -278,25 +278,6 @@ def test_fit_leaves_out_outliers():
 
 
 def _make_model(n_bins, seed=0):
-    tf.keras.utils.set_random_seed(seed)
-    base = build_model(input_shape=(n_bins, 3))
-    F = models.Model(base.inputs[0], ToRedshift(0.5, 0.3)(base.outputs[0]))
-    G = build_model(input_shape=(n_bins, 3))
-    return F, G, NU
-
-
-def test_fit_and_sample_on_a_catalogue(catalog, bands, feature_config):
-    model = _make_model(feature_config["n_bins"])
-    cop = fit_copula(model, catalog, bands, "i", feature_config, outlier=np.inf)
-    assert isinstance(cop, dict) and 0 <= cop["rho"] < 1 and cop["n_fit"] <= len(catalog)
-
-    draws = sample_redshifts(model, cop, catalog, bands, "i", feature_config, n_draws=7, rng=0)
-    assert draws.shape == (7, len(catalog)) and np.all((draws >= 0) & (draws <= DEFAULT_ZMAX))
-    again = sample_redshifts(model, cop, catalog, bands, "i", feature_config, n_draws=7, rng=0, chunk=3)
-    np.testing.assert_array_equal(draws, again)
-
-
-def _make_cross_fitted_model(n_bins, seed=0):
     """An untrained cross-fitted (F, G, nu), laid out as train_model returns it: F the average of F_A and F_B, G of
     G_A and G_B, with different weights in each half."""
     tf.keras.utils.set_random_seed(seed)
@@ -310,6 +291,17 @@ def _make_cross_fitted_model(n_bins, seed=0):
     F = models.Model(inputs, layers.Average()([net(inputs) for net in F_halves]))
     G = models.Model(inputs, layers.Average()([net(inputs) for net in G_halves]))
     return F, G, NU
+
+
+def test_fit_and_sample_on_a_catalogue(catalog, bands, feature_config):
+    model = _make_model(feature_config["n_bins"])
+    cop = fit_copula(model, catalog, bands, "i", feature_config, outlier=np.inf)
+    assert isinstance(cop, dict) and 0 <= cop["rho"] < 1 and cop["n_fit"] <= len(catalog)
+
+    draws = sample_redshifts(model, cop, catalog, bands, "i", feature_config, n_draws=7, rng=0)
+    assert draws.shape == (7, len(catalog)) and np.all((draws >= 0) & (draws <= DEFAULT_ZMAX))
+    again = sample_redshifts(model, cop, catalog, bands, "i", feature_config, n_draws=7, rng=0, chunk=3)
+    np.testing.assert_array_equal(draws, again)
 
 
 def _fit_inputs(monkeypatch):
@@ -328,35 +320,27 @@ def _fit_inputs(monkeypatch):
 def test_fit_copula_fits_a_cross_fitted_model_out_of_fold(monkeypatch, catalog, bands, feature_config):
     """On a cross-fitted model, each training object's PIT comes from the half-model that did not see it (F_B and
     G_B on half A, F_A and G_A on half B); the latents are the whole model's, as at sampling."""
-    model = _make_cross_fitted_model(feature_config["n_bins"])
+    model = _make_model(feature_config["n_bins"])
     X, _ = znn.copula.catalog_to_XY(catalog, bands, "i", feature_config)
     seen = _fit_inputs(monkeypatch)
 
-    cop = fit_copula(model, catalog, bands, "i", feature_config, outlier=np.inf)
-    assert cop["fit"] == "out_of_fold"
+    fit_copula(model, catalog, bands, "i", feature_config, outlier=np.inf)
     np.testing.assert_allclose(seen["mu"], _out_of_fold_location(model, X), rtol=1e-6)
     np.testing.assert_allclose(seen["scale"], _out_of_fold_scale(model, X), rtol=1e-6)
     np.testing.assert_allclose(seen["xi"], latent(model, X), rtol=1e-6)
     mu_in, scale_in = _location_scale(model, X)
     assert not np.allclose(seen["mu"], mu_in) and not np.allclose(seen["scale"], scale_in)  # a real difference
 
-    cop = fit_copula(model, catalog, bands, "i", feature_config, outlier=np.inf, out_of_fold=False)
-    assert cop["fit"] == "in_sample"
-    np.testing.assert_allclose(seen["mu"], mu_in, rtol=1e-6)
-    np.testing.assert_allclose(seen["scale"], scale_in, rtol=1e-6)
 
-
-def test_fit_copula_uses_a_single_network_as_it_is(monkeypatch, catalog, bands, feature_config):
-    """A model whose F and G are single networks has no out-of-fold p(z): the fit is in sample either way."""
-    model = _make_model(feature_config["n_bins"])
-    X, _ = znn.copula.catalog_to_XY(catalog, bands, "i", feature_config)
-    seen = _fit_inputs(monkeypatch)
-    mu_in, scale_in = _location_scale(model, X)
-    for out_of_fold in (True, False):
-        cop = fit_copula(model, catalog, bands, "i", feature_config, outlier=np.inf, out_of_fold=out_of_fold)
-        assert cop["fit"] == "in_sample"
-        np.testing.assert_allclose(seen["mu"], mu_in, rtol=1e-6)
-        np.testing.assert_allclose(seen["scale"], scale_in, rtol=1e-6)
+def test_fit_copula_refuses_a_model_that_is_not_cross_fitted(catalog, bands, feature_config):
+    """F and G single networks (a model trained before they were cross-fitted): no out-of-fold p(z), so no fit."""
+    tf.keras.utils.set_random_seed(0)
+    n_bins = feature_config["n_bins"]
+    base = build_model(input_shape=(n_bins, 3))
+    F = models.Model(base.inputs[0], ToRedshift(0.5, 0.3)(base.outputs[0]))
+    G = build_model(input_shape=(n_bins, 3))
+    with pytest.raises(ValueError, match="not cross-fitted"):
+        fit_copula((F, G, NU), catalog, bands, "i", feature_config)
 
 
 def test_fit_copula_needs_redshifts(catalog, bands, feature_config):

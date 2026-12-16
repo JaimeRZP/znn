@@ -231,20 +231,15 @@ def _networks(net):
 
 def _halves(net, name):
     """
-    The halves (name_A, name_B) of a cross-fitted F or G (name "F" or "G"), by their names, else in their order; None
-    for a single network.
+    The halves (name_A, name_B) of a cross-fitted F or G (name "F" or "G"), by their names, else in their order.
+    Raises ValueError for a network that is not cross-fitted (a model trained before F and G were).
     """
     halves = _networks(net)
     if len(halves) != 2:
-        return None
+        raise ValueError(f"{name} is not cross-fitted (the average of {name}_A and {name}_B, as train_model trains it)")
     by_name = {layer.name: layer for layer in halves}
     names = (name + "_A", name + "_B")
     return tuple(by_name[k] for k in names) if set(by_name) == set(names) else tuple(halves)
-
-
-def _mean_halves(mean_model):
-    """F_A and F_B of a cross-fitted F (the average of the two), or None for an F that is a single network."""
-    return _halves(mean_model, "F")
 
 
 def _out_of_fold(halves, X, transform):
@@ -276,23 +271,18 @@ def _cross_fit(name, train_half, halves):
 def _out_of_fold_location(model, X):
     """
     F's prediction mu, in log(1 + z), of each object of the training set X (in the order train_model was given it)
-    from the half of F that did not see it: F_B's on half A, F_A's on half B. None for an F that is a single network.
+    from the half of F that did not see it: F_B's on half A, F_A's on half B.
     """
-    F_halves = _mean_halves(model[0])
-    return None if F_halves is None else _out_of_fold(F_halves, X, np.log1p)
+    return _out_of_fold(_halves(model[0], "F"), X, np.log1p)
 
 
 def _out_of_fold_scale(model, X, min_scale=1e-3):
     """
     G's scale, in log(1 + z) (floored at min_scale), of each object of the training set X (in the order train_model
     was given it) from the half of G that did not see it: G_B's on half A, G_A's on half B (with
-    _out_of_fold_location, the p(z) of the half-model (F_B, G_B) or (F_A, G_A) that did not see the object). None for
-    a G that is a single network.
+    _out_of_fold_location, the p(z) of the half-model (F_B, G_B) or (F_A, G_A) that did not see the object).
     """
-    G_halves = _halves(model[1], "G")
-    if G_halves is None:
-        return None
-    return _out_of_fold(G_halves, X, lambda log_scale2: np.maximum(np.exp(0.5 * log_scale2), min_scale))
+    return _out_of_fold(_halves(model[1], "G"), X, lambda log_scale2: np.maximum(np.exp(0.5 * log_scale2), min_scale))
 
 
 def _train_model(
@@ -384,14 +374,13 @@ def _head_input(net, X):
 def latent(model, X):
     """
     The latent representation of features X the copula works in: the inputs of the last Dense layers of F_A, F_B, G_A
-    and G_B, concatenated, shape (N, n_units) (F or G alone in place of its halves for a model where it is a single
-    network). Units that are always zero (dead ReLUs) are included.
+    and G_B, concatenated, shape (N, n_units). Units that are always zero (dead ReLUs) are included.
 
     Two networks trained apart weight their weak directions differently, and the copula's PCA whitening gives those as
     much weight as the strong ones; concatenating them averages part of that noise out of the similarity of two
     objects (on held-out sets, n(z) chi2/dof about 10% lower with F_A, F_B and G than with F_A's latents alone).
     """
-    return np.hstack([_head_input(net, X) for net in _networks(model[0]) + _networks(model[1])])
+    return np.hstack([_head_input(net, X) for net in _halves(model[0], "F") + _halves(model[1], "G")])
 
 
 def _predict(model, X, ids=None, zmax=DEFAULT_ZMAX, min_scale=1e-3):
