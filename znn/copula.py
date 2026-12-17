@@ -3,7 +3,7 @@ from scipy import stats
 from scipy.optimize import minimize_scalar
 
 from .data import DEFAULT_FEATURE_CONFIG, catalog_to_XY
-from .models import _location_scale, latent
+from .models import _location_scale, _out_of_fold_location, _out_of_fold_scale, latent
 from .qp_output import DEFAULT_ZMAX, _mode, pz_cdf, pz_ppf
 
 __all__ = ["fit_copula", "sample_redshifts", "DEFAULT_NZ_BINS"]
@@ -142,13 +142,18 @@ def fit_copula(model, df, bands, ref_band, config=DEFAULT_FEATURE_CONFIG, filter
                bins=DEFAULT_NZ_BINS, zmax=DEFAULT_ZMAX):
     """
     Fit the copula of a trained model (F, H, nu) on its training set: the same labelled catalogue (and reference
-    redshifts Y) that train_model was given (see the top of the module).
+    redshifts Y) that train_model was given, in the same order (see the top of the module).
 
     df: the catalogue (see znn.io.read_catalog); bands, ref_band, config, filter_curves as for catalog_to_XY (the
         model's feature settings; load_model_file returns them as **features).
     Y: reference redshifts, in the order of df; by default its "redshift" column.
     outlier: objects whose PIT normal score exceeds this in absolute value are left out of the fit.
     bins: edges of the n(z) bins the objects are grouped in, by the mode of their p(z).
+
+    The PIT (and n(z) bin) of each object is taken from the half-model that was not trained on it: F_B and G_B on
+    half A, F_A and G_A on half B (models._out_of_fold_location and _out_of_fold_scale), so rho is fitted on p(z)s of
+    unseen objects, as the test objects are. The halves are found from the objects' positions, so df must be the
+    training catalogue in train_model's order. The latents are the whole model's (latent), as at sampling.
 
     Returns the copula as a dict (see the top of the module).
     """
@@ -157,7 +162,7 @@ def fit_copula(model, df, bands, ref_band, config=DEFAULT_FEATURE_CONFIG, filter
     if z_ref is None:
         raise ValueError("fit_copula needs reference redshifts: a 'redshift' column in df, or Y")
     z_ref = np.asarray(z_ref, dtype=np.float64)
-    mu, scale = _location_scale(model, X)
+    mu, scale = _out_of_fold_location(model, X), _out_of_fold_scale(model, X)
     return _fit_copula(latent(model, X), mu, scale, model[2], z_ref, outlier, bins, zmax)
 
 
