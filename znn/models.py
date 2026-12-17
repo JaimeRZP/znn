@@ -3,17 +3,19 @@ import pickle
 
 import numpy as np
 import tensorflow as tf
+from scipy.special import softplus
 from tensorflow.keras import callbacks, layers, models
 
 from .data import DEFAULT_FEATURE_CONFIG, catalog_to_XY
-from .io import load_filter_curves
+from .io import catalog_to_mags, load_filter_curves
 from .qp_output import DEFAULT_ZMAX, package_pdfs
 
 __all__ = [
     "build_model",
     "ToRedshift",
     "train_mean_model",
-    "train_scale_model",
+    "train_variance_model",
+    "with_brightness",
     "train_model",
     "predict",
     "latent",
@@ -23,13 +25,15 @@ __all__ = [
     "PRETRAINED_DIR",
     "DEFAULT_PRETRAINING",
     "DEFAULT_NU",
+    "NU_MIN",
 ]
 
 # Pre-trained models shipped with znn, as <name>.keras: "popcosmos" is an F trained on the pop-cosmos mock, on the
 # default feature grid (see README)
 PRETRAINED_DIR = os.path.join(os.path.dirname(__file__), "pretrained")
 DEFAULT_PRETRAINING = "popcosmos"
-DEFAULT_NU = 5.0  # degrees of freedom of the Student-t
+DEFAULT_NU = 5.0  # degrees of freedom of the Student-t G starts from, for every object
+NU_MIN = 2.05  # G's degrees of freedom are above this: the Student-t's variance, which G predicts, stays finite
 
 
 def _squeeze_excite(x, ratio=4):
@@ -94,6 +98,23 @@ class ToRedshift(layers.Layer):
     def get_config(self):
         config = super().get_config()
         config.update({"mean": self.mean, "std": self.std})
+        return config
+
+
+@tf.keras.utils.register_keras_serializable(package="znn")
+class AddConstant(layers.Layer):
+    """Add a constant vector to the last axis: G's outputs back in log(1 + z) (see train_variance_model)."""
+
+    def __init__(self, values, **kwargs):
+        super().__init__(**kwargs)
+        self.values = [float(v) for v in values]
+
+    def call(self, x):
+        return x + tf.constant(self.values, dtype=x.dtype)
+
+    def get_config(self):
+        config = super().get_config()
+        config.update({"values": self.values})
         return config
 
 
@@ -164,49 +185,90 @@ def train_mean_model(build_model_func, X, Y, EPOCHS=100, BATCH_SIZE=256, pretrai
     return models.Model(model.inputs[0], ToRedshift(Y_mean, Y_std)(model.outputs[0])), history
 
 
-def _student_t_nll(nu):
-    """Keras loss: the Student-t negative log-likelihood (no constants) of residuals y, given the log squared scale."""
-
-    def loss(y, log_scale2):
-        return tf.reduce_mean(
-            0.5 * log_scale2 + 0.5 * (nu + 1) * tf.math.log1p(tf.square(y) * tf.exp(-log_scale2) / nu)
-        )
-
-    return loss
-
-
-def train_scale_model(build_model_func, X, Y, mean_model, nu=DEFAULT_NU, EPOCHS=100, BATCH_SIZE=256, R=None,
-                      validation=None):
+def _brightness_scaling(m):
     """
-    Train G, the network predicting the spread of F's residuals, with F (mean_model) fixed: G learns the log squared
-    scale of a Student-t with nu degrees of freedom around F's prediction, by its negative log-likelihood, on all the
-    objects given. Returns (G, history).
+    How with_brightness standardises reference-band magnitudes m: by their median and standard deviation; the
+    faintest magnitude stands in for non-finite ones.
+    """
+    m = np.asarray(m, dtype=float)
+    finite = m[np.isfinite(m)]
+    return {"m0": float(np.median(finite)), "m_scale": float(np.std(finite)), "m_fill": float(finite.max())}
 
-    R: the residuals G learns, log(1 + Y) minus F's prediction, in log(1 + z); by default those of mean_model on X (Y
-    is then only used for them). validation: (X_val, R_val), objects G is not trained on and their residuals, in
-    log(1 + z): early stopping and learning-rate reduction then follow the loss on them, and G is the network of the
-    epoch where it was lowest (on its training objects, G learns to predict their residuals rather than their spread,
-    and its scales shrink). By default they follow the training loss.
 
-    The residuals are standardised with F's ToRedshift std (F_A's for a cross-fitted F), as F standardises its
-    target; a fixed offset appended to the trained network puts its output, the log squared scale, back in
-    log(1 + z). G always starts from scratch: a new instance of build_model_func.
+def with_brightness(X, m, brightness):
+    """
+    G's features: X with a fourth channel, the object's reference-band magnitude m standardised as brightness (see
+    _brightness_scaling), constant across wavelength. F's features are X alone: the curve of X is normalised by the
+    reference band, which removes the brightness from it.
+    """
+    m = np.asarray(m, dtype=float)
+    x = (np.where(np.isfinite(m), m, brightness["m_fill"]) - brightness["m0"]) / brightness["m_scale"]
+    channel = np.broadcast_to(x[:, None, None], (*X.shape[:2], 1)).astype(X.dtype)
+    return np.concatenate([X, channel], axis=-1)
+
+
+def _features(df, bands, ref_band, config=DEFAULT_FEATURE_CONFIG, filter_curves=None):
+    """The features X of a catalogue (catalog_to_XY), its redshifts (or None) and its reference-band magnitudes."""
+    X, Y = catalog_to_XY(df, bands, ref_band, config, filter_curves=filter_curves)
+    m = catalog_to_mags(df, bands, config["nondetect_value"])[list(bands).index(ref_band)]
+    return X, Y, np.asarray(m, dtype=float)
+
+
+def _nu(raw):
+    """G's degrees of freedom from its second output: NU_MIN + softplus(raw)."""
+    return NU_MIN + tf.nn.softplus(raw)
+
+
+def _student_t_nll(y, outputs):
+    """
+    Keras loss of G: the Student-t negative log-likelihood of residuals y, normalisation included (nu is fitted), for
+    G's outputs (log variance V, raw nu): nu = NU_MIN + softplus(raw), and the scale s of the Student-t is the one of
+    variance V, s^2 = V (nu - 2) / nu.
+    """
+    y = tf.reshape(tf.cast(y, outputs.dtype), [-1])
+    log_variance, nu = outputs[:, 0], _nu(outputs[:, 1])
+    log_scale2 = log_variance + tf.math.log((nu - 2.0) / nu)
+    return tf.reduce_mean(
+        tf.math.lgamma(0.5 * nu) - tf.math.lgamma(0.5 * (nu + 1.0)) + 0.5 * tf.math.log(nu * np.pi)
+        + 0.5 * log_scale2 + 0.5 * (nu + 1.0) * tf.math.log1p(tf.square(y) * tf.exp(-log_scale2) / nu)
+    )
+
+
+def _two_outputs(net):
+    """net with its last Dense layer replaced by two outputs (log variance, raw nu), starting at nu = DEFAULT_NU."""
+    head = next(layer for layer in reversed(net.layers) if isinstance(layer, layers.Dense))
+    raw_nu = float(np.log(np.expm1(DEFAULT_NU - NU_MIN)))
+    out = layers.Dense(2, bias_initializer=tf.keras.initializers.Constant([0.0, raw_nu]))(head.input)
+    return models.Model(net.inputs[0], out)
+
+
+def train_variance_model(build_model_func, X, R, EPOCHS=100, BATCH_SIZE=256, validation=None):
+    """
+    Train G, the network predicting the spread of F's residuals R (in log(1 + z)) on features X: for each object, the
+    variance V and the degrees of freedom nu of a Student-t, by its negative log-likelihood (_student_t_nll). G is
+    build_model_func's network with a head of two outputs, (log V, raw nu), nu = NU_MIN + softplus(raw). Returns
+    (G, history); G's first output is the log variance in log(1 + z).
+
+    validation: (X_val, R_val), objects G is not trained on and their residuals: early stopping and learning-rate
+    reduction then follow the loss on them, and G is the network of the epoch where it was lowest. By default they
+    follow the training loss.
+
+    The residuals are standardised by their root mean square; a fixed offset appended to the trained network puts
+    the log variance back in log(1 + z). G starts from scratch, at nu = DEFAULT_NU for every object.
     """
     tf.keras.backend.clear_session()
 
-    to_z = _first(mean_model).layers[-1]
-    if R is None:
-        R = np.log1p(Y) - np.log1p(mean_model.predict(X, batch_size=4096, verbose=0).ravel())
-
+    R = np.asarray(R, dtype=float)
+    rms = float(np.sqrt(np.mean(R**2)))
     if validation is not None:
         X_val, R_val = validation
-        validation = (X_val, np.asarray(R_val) / to_z.std)  # standardised as the training target
+        validation = (X_val, np.asarray(R_val) / rms)  # standardised as the training target
 
-    model = build_model_func(input_shape=X.shape[1:])
-    model.compile(optimizer=tf.keras.optimizers.Adam(1e-3), loss=_student_t_nll(nu))
+    model = _two_outputs(build_model_func(input_shape=X.shape[1:]))
+    model.compile(optimizer=tf.keras.optimizers.Adam(1e-3), loss=_student_t_nll)
     history = model.fit(
         X,
-        np.asarray(R) / to_z.std,
+        R / rms,
         epochs=EPOCHS,
         batch_size=BATCH_SIZE,
         validation_data=validation,
@@ -214,8 +276,15 @@ def train_scale_model(build_model_func, X, Y, mean_model, nu=DEFAULT_NU, EPOCHS=
         verbose=2,
     )
     # a new (uncompiled) model, so its architecture (save_model_file) does not refer to the custom loss
-    offset = layers.Rescaling(1.0, offset=float(np.log(to_z.std**2)))
+    offset = AddConstant([np.log(rms**2), 0.0])
     return models.Model(model.inputs[0], offset(model.outputs[0])), history
+
+
+def _scale_nu(outputs, min_scale=1e-3):
+    """The p(z) scale (floored at min_scale) and degrees of freedom, from G's outputs (N, 2): (log variance, raw nu)."""
+    outputs = np.asarray(outputs, dtype=np.float64)
+    nu = NU_MIN + softplus(outputs[:, 1])
+    return np.maximum(np.sqrt(np.exp(outputs[:, 0]) * (nu - 2.0) / nu), min_scale), nu
 
 
 def _cross_fit_halves(n):
@@ -239,11 +308,14 @@ def _halves(net, name):
     return tuple(by_name[k] for k in names) if set(by_name) == set(names) else tuple(halves)
 
 
-def _out_of_fold(halves, X, transform):
-    """transform of the halves' outputs on each object of the training set X from the half that did not see it."""
-    values = np.empty(len(X))
+def _out_of_fold(halves, X):
+    """The halves' outputs on each object of the training set X from the half that did not see it."""
+    values = None
     for net, out in zip(halves, _cross_fit_halves(len(X))[::-1]):  # the A network on B, the B network on A
-        values[out] = transform(net.predict(X[out], batch_size=4096, verbose=0).ravel())
+        pred = net.predict(X[out], batch_size=4096, verbose=0)
+        if values is None:
+            values = np.empty((len(X),) + pred.shape[1:])
+        values[out] = pred
     return values
 
 
@@ -270,38 +342,49 @@ def _out_of_fold_location(model, X):
     F's prediction mu, in log(1 + z), of each object of the training set X (in the order train_model was given it)
     from the half of F that did not see it: F_B's on half A, F_A's on half B.
     """
-    return _out_of_fold(_halves(model[0], "F"), X, np.log1p)
+    return np.log1p(_out_of_fold(_halves(model[0], "F"), X).ravel())
 
 
-def _out_of_fold_scale(model, X, min_scale=1e-3):
+def _out_of_fold_scale(model, X, m, min_scale=1e-3):
     """
-    G's scale, in log(1 + z) (floored at min_scale), of each object of the training set X (in the order train_model
-    was given it) from the half of G that did not see it: G_B's on half A, G_A's on half B (with
-    _out_of_fold_location, the p(z) of the half-model (F_B, G_B) or (F_A, G_A) that did not see the object).
+    G's scale (floored at min_scale) and degrees of freedom, of each object of the training set X, of reference-band
+    magnitude m (in the order train_model was given it), from the half of G that did not see it: G_B's on half A, G_A's
+    on half B (with _out_of_fold_location, the p(z) of the half-model (F_B, G_B) or (F_A, G_A) that did not see it).
     """
-    return _out_of_fold(_halves(model[1], "G"), X, lambda log_scale2: np.maximum(np.exp(0.5 * log_scale2), min_scale))
+    return _scale_nu(_out_of_fold(_halves(model[1], "G"), with_brightness(X, m, model[2])), min_scale)
 
 
-def _train_model(
-    build_model_func,
-    X,
-    Y,
-    nu=DEFAULT_NU,
-    EPOCHS=100,
-    BATCH_SIZE=256,
-    pretraining=DEFAULT_PRETRAINING,
-):
+def _train_variance_model(build_model_func, X, Y, m, mean_model, EPOCHS=100, BATCH_SIZE=256):
     """
-    Train the model on features X and redshifts Y, by cross-fitting, so that G learns the errors of F on objects F
-    has not seen: the objects are split into two random halves A and B, F_A is trained on A and F_B on B
-    (train_mean_model, from pretraining), then G_A on A and G_B on B (train_scale_model, from scratch), with the
-    residuals of the F that did not see them: G_A learns F_B's residuals on A, G_B F_A's on B. F is the average of
-    F_A and F_B, G of G_A and G_B (of their log squared scales). Each half is the validation set of the other: F_A
-    stops early where its loss on B is lowest, and F_B on A (B then chooses F_A's last epoch, a single number fitted
-    on half the objects: the residuals G learns are as good as unseen); G_A stops where its loss on F_A's residuals
-    on B is lowest, and G_B on F_B's on A.
+    The second step of _train_model, for a cross-fitted F (mean_model): G_A and G_B, on X with the brightness channel
+    of the reference-band magnitudes m (with_brightness), by cross-fitting on the residuals of the half of F that did
+    not see each object. Returns (G, brightness, (G_A's history, G_B's history)).
+    """
+    halves = _cross_fit_halves(len(Y))
+    R = np.log1p(Y) - _out_of_fold_location((mean_model, None, None), X)  # each from the F that did not see it
+    brightness = _brightness_scaling(m)
+    X_G = with_brightness(X, m, brightness)
+    variance_model, _, histories = _cross_fit(
+        "G",
+        lambda fit, out: train_variance_model(build_model_func, X_G[fit], R[fit], EPOCHS, BATCH_SIZE,
+                                              validation=(X_G[out], R[out])),
+        halves,
+    )
+    return variance_model, brightness, histories
 
-    Returns ((F, G, nu), ((F_A's history, F_B's history), (G_A's history, G_B's history))).
+
+def _train_model(build_model_func, X, Y, m, EPOCHS=100, BATCH_SIZE=256, pretraining=DEFAULT_PRETRAINING):
+    """
+    Train the model on features X, reference-band magnitudes m and redshifts Y, by cross-fitting, so that G learns
+    the errors of F on objects F has not seen: the objects are split into two random halves A and B, F_A is trained
+    on A and F_B on B (train_mean_model, from pretraining), then G_A on A and G_B on B (train_variance_model, from
+    scratch, on X with the brightness channel, with_brightness), with the residuals of the F that did not see them:
+    G_A learns F_B's residuals on A, G_B F_A's on B. F is the average of F_A and F_B, G of G_A and G_B (of their
+    outputs, the log variance and raw degrees of freedom). Each half is the validation set of the other: F_A stops
+    early where its loss on B is lowest, and F_B on A; G_A stops where its loss on F_A's residuals on B is lowest,
+    and G_B on F_B's on A.
+
+    Returns ((F, G, brightness), ((F_A's history, F_B's history), (G_A's history, G_B's history))).
     """
     halves = _cross_fit_halves(len(Y))
     mean_model, _, mean_histories = _cross_fit(
@@ -310,14 +393,9 @@ def _train_model(
                                           validation=(X[out], Y[out])),
         halves,
     )
-    R = np.log1p(Y) - _out_of_fold_location((mean_model, None, nu), X)  # each from the F that did not see it
-    scale_model, _, scale_histories = _cross_fit(
-        "G",
-        lambda fit, out: train_scale_model(build_model_func, X[fit], Y[fit], mean_model, nu, EPOCHS, BATCH_SIZE,
-                                           R=R[fit], validation=(X[out], R[out])),
-        halves,
-    )
-    return (mean_model, scale_model, float(nu)), (mean_histories, scale_histories)
+    variance_model, brightness, variance_histories = _train_variance_model(build_model_func, X, Y, m, mean_model,
+                                                                           EPOCHS, BATCH_SIZE)
+    return (mean_model, variance_model, brightness), (mean_histories, variance_histories)
 
 
 def train_model(
@@ -328,7 +406,6 @@ def train_model(
     config=DEFAULT_FEATURE_CONFIG,
     filter_curves=None,
     Y=None,
-    nu=DEFAULT_NU,
     EPOCHS=100,
     BATCH_SIZE=256,
     pretraining=DEFAULT_PRETRAINING,
@@ -336,30 +413,34 @@ def train_model(
     """
     Train the model on a catalogue: its features (catalog_to_XY, on the photometry as given; the photometric errors
     are not used), then F and G (see the top of this module), by cross-fitting on two halves of the catalogue (see
-    _train_model): G learns the errors of F on objects F has not seen. Early stopping and learning-rate reduction
-    follow the loss on the other half, for each half of F and of G. The copula of the model (fit_copula) is then
-    fitted on the same training set.
+    _train_model): G learns the errors of F on objects F has not seen, as the variance and degrees of freedom of a
+    Student-t per object, from X and the object's brightness. Early stopping and learning-rate reduction follow the
+    loss on the other half, for each half of F and of G. The copula of the model (fit_copula) is then fitted on the
+    same training set.
 
     df: the training catalogue (see znn.io.read_catalog).
-    bands, ref_band, config, filter_curves: feature settings, as for catalog_to_XY.
+    bands, ref_band, config, filter_curves: feature settings, as for catalog_to_XY; G also sees the magnitude in
+        ref_band (with_brightness).
     Y: reference redshifts, in the order of df; by default its "redshift" column.
-    nu: degrees of freedom of the Student-t G learns.
     pretraining: what F starts from: "popcosmos" (default, shipped with znn; needs the default feature config), the
         path of a .keras file, a trained model (its F), or None (from scratch). G always starts from scratch.
 
-    Returns ((F, G, nu), ((F_A's history, F_B's history), (G_A's history, G_B's history))).
+    Returns ((F, G, brightness), ((F_A's history, F_B's history), (G_A's history, G_B's history))).
     """
-    X, Y_catalog = catalog_to_XY(df, bands, ref_band, config, filter_curves=filter_curves)
+    X, Y_catalog, m = _features(df, bands, ref_band, config, filter_curves)
     Y = Y_catalog if Y is None else np.asarray(Y)
-    return _train_model(build_model_func, X, Y, nu, EPOCHS, BATCH_SIZE, pretraining)
+    return _train_model(build_model_func, X, Y, m, EPOCHS, BATCH_SIZE, pretraining)
 
 
-def _location_scale(model, X, min_scale=1e-3):
-    """Per-object p(z) parameters of features X: F's prediction mu and G's scale (floored at min_scale), in log(1 + z)."""
-    mean_model, scale_model, _ = model
-    mu = np.log1p(mean_model.predict(X, batch_size=4096, verbose=0).ravel())
-    scale = np.maximum(np.exp(0.5 * scale_model.predict(X, batch_size=4096, verbose=0).ravel()), min_scale)
-    return mu.astype(np.float64), scale.astype(np.float64)
+def _location_scale(model, X, m, min_scale=1e-3):
+    """
+    Per-object p(z) parameters of features X and reference-band magnitudes m: F's prediction mu and the scale (floored
+    at min_scale), in log(1 + z), and the degrees of freedom nu, from G's variance and degrees of freedom.
+    """
+    mean_model, variance_model, brightness = model
+    mu = np.log1p(mean_model.predict(X, batch_size=4096, verbose=0).ravel()).astype(np.float64)
+    outputs = variance_model.predict(with_brightness(X, m, brightness), batch_size=4096, verbose=0)
+    return (mu, *_scale_nu(outputs, min_scale))
 
 
 def _head_input(net, X):
@@ -368,64 +449,68 @@ def _head_input(net, X):
     return models.Model(net.inputs[0], head.input).predict(X, batch_size=4096, verbose=0)
 
 
-def latent(model, X):
+def latent(model, X, m):
     """
-    The latent representation of features X the copula works in: the inputs of the last Dense layers of F_A, F_B, G_A
-    and G_B, concatenated, shape (N, n_units). Units that are always zero (dead ReLUs) are included.
+    The latent representation of features X (and reference-band magnitudes m, G's brightness) the copula works in:
+    the inputs of the last Dense layers of F_A, F_B, G_A and G_B, concatenated, shape (N, n_units). Units that are
+    always zero (dead ReLUs) are included.
 
     Two networks trained apart weight their weak directions differently, and the copula's PCA whitening gives those as
     much weight as the strong ones; concatenating them averages part of that noise out of the similarity of two
     objects (on held-out sets, n(z) chi2/dof about 10% lower with F_A, F_B and G than with F_A's latents alone).
     """
-    return np.hstack([_head_input(net, X) for net in _halves(model[0], "F") + _halves(model[1], "G")])
+    X_G = with_brightness(X, m, model[2])
+    return np.hstack([_head_input(net, X) for net in _halves(model[0], "F")]
+                     + [_head_input(net, X_G) for net in _halves(model[1], "G")])
 
 
-def _predict(model, X, ids=None, zmax=DEFAULT_ZMAX, min_scale=1e-3):
+def _predict(model, X, m, ids=None, zmax=DEFAULT_ZMAX, min_scale=1e-3):
     """
-    p(z) of features X with a trained model (F, G, nu): a Student-t in log(1 + z) with F's prediction as location,
-    G's scale (floored at min_scale) and nu degrees of freedom, truncated to z in [0, zmax] (see package_pdfs).
+    p(z) of features X and reference-band magnitudes m with a trained model (F, G, brightness): a Student-t in
+    log(1 + z) with F's prediction as location and G's variance and degrees of freedom (the scale floored at
+    min_scale), truncated to z in [0, zmax] (see package_pdfs).
     """
-    mu, scale = _location_scale(model, X, min_scale)
-    return package_pdfs(mu, scale, model[2], ids=ids, zmax=zmax)
+    return package_pdfs(*_location_scale(model, X, m, min_scale), ids=ids, zmax=zmax)
 
 
 def predict(
     model, df, bands, ref_band, config=DEFAULT_FEATURE_CONFIG, filter_curves=None, ids=None, zmax=DEFAULT_ZMAX
 ):
     """
-    Predict p(z) for a catalogue with a trained model (F, G, nu): a Student-t in log(1 + z) around F's prediction,
-    with G's scale and nu degrees of freedom, truncated to z in [0, zmax].
+    Predict p(z) for a catalogue with a trained model (F, G, brightness): a Student-t in log(1 + z) around F's
+    prediction, with G's variance and degrees of freedom for each object (G also sees its ref_band magnitude),
+    truncated to z in [0, zmax].
 
     df: the catalogue (see znn.io.read_catalog).
     bands, ref_band, config, filter_curves: the feature settings the model was trained with, as for catalog_to_XY;
         load_model_file returns them as a dict to pass as **features.
     ids: per-object identifiers for the p(z). Defaults to the sample order index (0..N-1).
 
-    The p(z) is predicted on the photometry as given: G's scale already includes the photometric noise of the data
+    The p(z) is predicted on the photometry as given: G's variance already includes the photometric noise of the data
     it was trained on.
 
     Returns the p(z), as a qp interp_irregular Ensemble with zmode, zmean and zstd in its ancil (or the fallback
     DataFrame, see package_pdfs).
     """
-    X, _ = catalog_to_XY(df, bands, ref_band, config, filter_curves=filter_curves)
-    return _predict(model, X, ids=ids, zmax=zmax)
+    X, _, m = _features(df, bands, ref_band, config, filter_curves)
+    return _predict(model, X, m, ids=ids, zmax=zmax)
 
 
 def save_model_file(path, model, bands, ref_band, config):
     """
     Save a trained model and everything needed to rebuild its inputs into a single pickle file.
 
-    model: (F, G, nu), as returned by train_model.
+    model: (F, G, brightness), as returned by train_model.
     bands, ref_band, config: the feature settings the model was trained with (see znn.catalog_to_XY). The filter
         curves are loaded and stored too, so estimation does not depend on the filter files still existing.
 
     F and G are stored as their architecture (JSON) and weights rather than pickled Keras objects.
     """
-    mean_model, scale_model, nu = model
+    mean_model, variance_model, brightness = model
     payload = {
         "mean": {"architecture": mean_model.to_json(), "weights": mean_model.get_weights()},
-        "scale": {"architecture": scale_model.to_json(), "weights": scale_model.get_weights()},
-        "nu": float(nu),
+        "variance": {"architecture": variance_model.to_json(), "weights": variance_model.get_weights()},
+        "brightness": {k: float(v) for k, v in brightness.items()},
         "features": {
             "bands": bands,
             "ref_band": ref_band,
@@ -447,23 +532,13 @@ def load_model_file(path):
     """
     Load a model saved with save_model_file.
 
-    Returns (model, features): model is (F, G, nu), and features holds the stored settings as keyword arguments for
-    predict (and catalog_to_XY), i.e. ``pz = predict(model, df, **features)``.
+    Returns (model, features): model is (F, G, brightness), and features holds the stored settings as keyword
+    arguments for predict (and catalog_to_XY), i.e. ``pz = predict(model, df, **features)``.
     """
     with open(path, "rb") as f:
         payload = pickle.load(f)
-
-    if "members" in payload:
-        # the earlier layout: [(F, 0, 1), (G, log s**2, nu)], G's output in F's standardised units
-        assert len(payload["members"]) == 2, f"{path} holds an ensemble, not a model"
-        mean, scale = payload["members"]
-        scale_model = _from_json(scale)
-        scale_model = models.Model(
-            scale_model.inputs[0], layers.Rescaling(1.0, offset=scale["Y_mean"])(scale_model.outputs[0])
-        )
-        return (_from_json(mean), scale_model, scale["Y_std"]), payload["features"]
-
-    return (_from_json(payload["mean"]), _from_json(payload["scale"]), payload["nu"]), payload["features"]
+    model = (_from_json(payload["mean"]), _from_json(payload["variance"]), payload["brightness"])
+    return model, payload["features"]
 
 
 def load_pretrained(name=DEFAULT_PRETRAINING):

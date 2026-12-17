@@ -28,7 +28,16 @@ from znn.copula import (
     sample_redshifts,
 )
 import znn.copula
-from znn.models import ToRedshift, _location_scale, _out_of_fold_location, _out_of_fold_scale, build_model, latent
+from znn.models import (
+    ToRedshift,
+    _features,
+    _location_scale,
+    _out_of_fold_location,
+    _out_of_fold_scale,
+    _two_outputs,
+    build_model,
+    latent,
+)
 from znn.qp_output import DEFAULT_ZMAX, _ppf, pz_cdf, pz_ppf
 
 NU = 5.0
@@ -278,19 +287,19 @@ def test_fit_leaves_out_outliers():
 
 
 def _make_model(n_bins, seed=0):
-    """An untrained cross-fitted (F, G, nu), laid out as train_model returns it: F the average of F_A and F_B, G of
-    G_A and G_B, with different weights in each half."""
+    """An untrained cross-fitted (F, G, brightness), laid out as train_model returns it: F the average of F_A and F_B,
+    G of G_A and G_B (two outputs, on X with the brightness channel), with different weights in each half."""
     tf.keras.utils.set_random_seed(seed)
-    inputs = layers.Input((n_bins, 3))
+    inputs, inputs_G = layers.Input((n_bins, 3)), layers.Input((n_bins, 4))
     F_halves, G_halves = [], []
     for k, (mean, std) in zip("AB", [(0.4, 0.3), (0.6, 0.3)]):
         base = build_model(input_shape=(n_bins, 3))
         F_halves.append(models.Model(base.inputs[0], ToRedshift(mean, std)(base.outputs[0]), name=f"F_{k}"))
-        G = build_model(input_shape=(n_bins, 3))
+        G = _two_outputs(build_model(input_shape=(n_bins, 4)))
         G_halves.append(models.Model(G.inputs[0], G.outputs[0], name=f"G_{k}"))
     F = models.Model(inputs, layers.Average()([net(inputs) for net in F_halves]))
-    G = models.Model(inputs, layers.Average()([net(inputs) for net in G_halves]))
-    return F, G, NU
+    G = models.Model(inputs_G, layers.Average()([net(inputs_G) for net in G_halves]))
+    return F, G, {"m0": 23.0, "m_scale": 1.0, "m_fill": 26.0}
 
 
 def test_fit_and_sample_on_a_catalogue(catalog, bands, feature_config):
@@ -309,9 +318,9 @@ def _fit_inputs(monkeypatch):
     seen = {}
     fit = znn.copula._fit_copula
 
-    def spy(xi, mu, scale, *args, **kwargs):
-        seen.update(xi=xi, mu=mu, scale=scale)
-        return fit(xi, mu, scale, *args, **kwargs)
+    def spy(xi, mu, scale, nu, *args, **kwargs):
+        seen.update(xi=xi, mu=mu, scale=scale, nu=nu)
+        return fit(xi, mu, scale, nu, *args, **kwargs)
 
     monkeypatch.setattr(znn.copula, "_fit_copula", spy)
     return seen
@@ -321,14 +330,17 @@ def test_fit_copula_fits_a_cross_fitted_model_out_of_fold(monkeypatch, catalog, 
     """On a cross-fitted model, each training object's PIT comes from the half-model that did not see it (F_B and
     G_B on half A, F_A and G_A on half B); the latents are the whole model's, as at sampling."""
     model = _make_model(feature_config["n_bins"])
-    X, _ = znn.copula.catalog_to_XY(catalog, bands, "i", feature_config)
+    X, _, m = _features(catalog, bands, "i", feature_config)
     seen = _fit_inputs(monkeypatch)
 
     fit_copula(model, catalog, bands, "i", feature_config, outlier=np.inf)
+    scale, nu = _out_of_fold_scale(model, X, m)
     np.testing.assert_allclose(seen["mu"], _out_of_fold_location(model, X), rtol=1e-6)
-    np.testing.assert_allclose(seen["scale"], _out_of_fold_scale(model, X), rtol=1e-6)
-    np.testing.assert_allclose(seen["xi"], latent(model, X), rtol=1e-6)
-    mu_in, scale_in = _location_scale(model, X)
+    np.testing.assert_allclose(seen["scale"], scale, rtol=1e-6)
+    np.testing.assert_allclose(seen["nu"], nu, rtol=1e-6)
+    assert np.ptp(nu) > 0  # one per object
+    np.testing.assert_allclose(seen["xi"], latent(model, X, m), rtol=1e-6)
+    mu_in, scale_in, _ = _location_scale(model, X, m)
     assert not np.allclose(seen["mu"], mu_in) and not np.allclose(seen["scale"], scale_in)  # a real difference
 
 
