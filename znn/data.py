@@ -15,6 +15,7 @@ __all__ = [
     "make_incomplete_nir_data",
     "catalog_to_XY",
     "with_brightness",
+    "brightness_scaling",
     "N_CHANNELS",
 ]
 
@@ -34,17 +35,29 @@ DEFAULT_FEATURE_CONFIG = {
 }
 
 
-def with_brightness(df, bands, ref_band, config=DEFAULT_FEATURE_CONFIG):
+def brightness_scaling(df, bands, ref_band, config=DEFAULT_FEATURE_CONFIG):
     """
-    config with a brightness channel: catalog_to_XY then appends the reference-band magnitude, standardised with the
-    median and std of its finite values in df (the training catalogue), as a 4th channel, constant in wavelength.
-    Non-finite magnitudes get the faintest finite one. Only F reads it (see znn.models); save the returned config
-    with the model, so it is applied with the same scaling at prediction.
+    How with_brightness standardises the reference-band magnitude: by the median ("m0") and standard deviation
+    ("m_scale") of its finite values in df; non-finite magnitudes get the faintest finite one ("m_fill").
     """
     m = catalog_to_mags(df, bands, config["nondetect_value"])[list(bands).index(ref_band)]
     m = m[np.isfinite(m)]
-    scaling = {"m0": float(np.median(m)), "m_scale": float(np.std(m)), "m_fill": float(np.max(m))}
-    return {**config, "brightness": scaling}
+    return {"m0": float(np.median(m)), "m_scale": float(np.std(m)), "m_fill": float(np.max(m))}
+
+
+def with_brightness(df, bands, ref_band, config=DEFAULT_FEATURE_CONFIG, scaling=None):
+    """
+    config with a brightness channel: catalog_to_XY then appends the reference-band magnitude, standardised, as a 4th
+    channel, constant in wavelength. F and G both read it (see znn.models); save the returned config with the model,
+    so it is applied with the same scaling at prediction.
+
+    scaling: the standardisation, as brightness_scaling returns it; by default that of df (the training catalogue).
+    Give the pre-training's (znn.pretrained_brightness) when F starts from a pre-training with brightness, so that a
+    magnitude means the same input to F as in its pre-training.
+    """
+    if scaling is None:
+        scaling = brightness_scaling(df, bands, ref_band, config)
+    return {**config, "brightness": {k: float(scaling[k]) for k in ("m0", "m_scale", "m_fill")}}
 
 
 def rebin_filter(bin_edges, counts, new_edges):

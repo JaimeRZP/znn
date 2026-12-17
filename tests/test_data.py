@@ -194,3 +194,12 @@ def test_brightness_channel_fills_a_missing_reference_magnitude_with_the_faintes
     faint = box_catalog.assign(mag_i=[22.0, np.nan, 21.0, 22.0])
     X_b, _ = catalog_to_XY(faint, box_bands, "i", config)
     np.testing.assert_allclose(X_b[1, :, N_CHANNELS], (b["m_fill"] - b["m0"]) / b["m_scale"], rtol=1e-6)
+
+
+def test_brightness_scaling_can_be_given(box_catalog, box_bands):
+    """A pre-training's scaling replaces the catalogue's own."""
+    scaling = {"m0": 23.0, "m_scale": 2.0, "m_fill": 26.0}
+    config = with_brightness(box_catalog, box_bands, "i", CONFIG, scaling=scaling)
+    assert config["brightness"] == scaling
+    X_b, _ = catalog_to_XY(box_catalog, box_bands, "i", config)
+    np.testing.assert_allclose(X_b[:, 0, N_CHANNELS], (box_catalog["mag_i"].to_numpy() - 23.0) / 2.0, rtol=1e-6)

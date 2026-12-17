@@ -1,3 +1,4 @@
+import json
 import os
 import pickle
 
@@ -21,6 +22,7 @@ __all__ = [
     "save_model_file",
     "load_model_file",
     "load_pretrained",
+    "pretrained_brightness",
     "PRETRAINED_DIR",
     "DEFAULT_PRETRAINING",
     "DEFAULT_NU",
@@ -529,10 +531,28 @@ def load_model_file(path):
     return model, payload["features"]
 
 
+def _pretrained_path(name, ext):
+    """The file of a pre-training: name (shipped with znn, in PRETRAINED_DIR) or the path of its .keras file, with
+    the extension ext."""
+    stem = name[: -len(".keras")] if name.endswith(".keras") else os.path.join(PRETRAINED_DIR, name)
+    return stem + ext
+
+
+def pretrained_brightness(name):
+    """
+    The brightness scaling a pre-training was trained with (see znn.data.with_brightness), stored next to its .keras
+    file as <name>.json, or None: a pre-training without brightness, None (from scratch) or a trained model.
+    """
+    if not isinstance(name, str) or not os.path.exists(path := _pretrained_path(name, ".json")):
+        return None
+    with open(path) as f:
+        return json.load(f)["brightness"]
+
+
 def load_pretrained(name=DEFAULT_PRETRAINING):
     """
     A pre-trained F: one shipped with znn (name, e.g. "popcosmos", in PRETRAINED_DIR) or the path of a .keras file.
     Inputs must be built with the feature config it was trained with, the default one for "popcosmos".
     """
-    path = name if name.endswith(".keras") else os.path.join(PRETRAINED_DIR, f"{name}.keras")
+    path = _pretrained_path(name, ".keras")
     return tf.keras.models.load_model(path)

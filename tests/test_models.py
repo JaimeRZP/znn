@@ -188,6 +188,16 @@ def test_train_model_cross_fits_F_and_G(tmp_path, catalog, bands, feature_config
     znn.train_model(build_model, catalog, bands, "i", feature_config, EPOCHS=1, BATCH_SIZE=8, pretraining=model)
 
 
+def test_pretrained_brightness_is_read_next_to_the_keras_file(tmp_path):
+    import json
+
+    assert znn.pretrained_brightness("popcosmos") is None  # shipped without brightness
+    assert znn.pretrained_brightness(None) is None
+    scaling = {"m0": 23.5, "m_scale": 1.5, "m_fill": 25.5}
+    (tmp_path / "pre.json").write_text(json.dumps({"brightness": scaling}))
+    assert znn.pretrained_brightness(str(tmp_path / "pre.keras")) == scaling
+
+
 def test_widened_pretraining_computes_what_it_did():
     """F started from a pre-training on fewer channels than X has: zero weights on the extra ones."""
     start = znn.load_pretrained()
