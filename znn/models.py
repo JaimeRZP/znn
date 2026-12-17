@@ -3,7 +3,7 @@ import pickle
 
 import numpy as np
 import tensorflow as tf
-from scipy.special import softplus
+from scipy.special import expit, logit
 from tensorflow.keras import callbacks, layers, models
 
 from .data import DEFAULT_FEATURE_CONFIG, catalog_to_XY
@@ -26,6 +26,7 @@ __all__ = [
     "DEFAULT_PRETRAINING",
     "DEFAULT_NU",
     "NU_MIN",
+    "NU_MAX",
 ]
 
 # Pre-trained models shipped with znn, as <name>.keras: "popcosmos" is an F trained on the pop-cosmos mock, on the
@@ -34,6 +35,9 @@ PRETRAINED_DIR = os.path.join(os.path.dirname(__file__), "pretrained")
 DEFAULT_PRETRAINING = "popcosmos"
 DEFAULT_NU = 5.0  # degrees of freedom of the Student-t G starts from, for every object
 NU_MIN = 2.05  # G's degrees of freedom are above this: the Student-t's variance, which G predicts, stays finite
+NU_MAX = 1000.0  # and below this, Gaussian for any practical purpose (and lgamma stays accurate in float32)
+# G predicts 1/nu, the tailedness (0 for a Gaussian), in [1/NU_MAX, 1/NU_MIN]: xi = XI_MIN + (XI_MAX - XI_MIN) sigmoid(raw)
+XI_MIN, XI_MAX = 1.0 / NU_MAX, 1.0 / NU_MIN
 
 
 def _squeeze_excite(x, ratio=4):
@@ -215,14 +219,19 @@ def _features(df, bands, ref_band, config=DEFAULT_FEATURE_CONFIG, filter_curves=
 
 
 def _nu(raw):
-    """G's degrees of freedom from its second output: NU_MIN + softplus(raw)."""
-    return NU_MIN + tf.nn.softplus(raw)
+    """G's degrees of freedom from its second output: 1 / (XI_MIN + (XI_MAX - XI_MIN) sigmoid(raw))."""
+    return 1.0 / (XI_MIN + (XI_MAX - XI_MIN) * tf.sigmoid(raw))
+
+
+def _raw_nu(nu):
+    """The second output of G for degrees of freedom nu (the inverse of _nu)."""
+    return logit((1.0 / np.asarray(nu, dtype=np.float64) - XI_MIN) / (XI_MAX - XI_MIN))
 
 
 def _student_t_nll(y, outputs):
     """
     Keras loss of G: the Student-t negative log-likelihood of residuals y, normalisation included (nu is fitted), for
-    G's outputs (log variance V, raw nu): nu = NU_MIN + softplus(raw), and the scale s of the Student-t is the one of
+    G's outputs (log variance V, raw nu): 1/nu = XI_MIN + (XI_MAX - XI_MIN) sigmoid(raw), and the scale s of the Student-t is the one of
     variance V, s^2 = V (nu - 2) / nu.
     """
     y = tf.reshape(tf.cast(y, outputs.dtype), [-1])
@@ -237,7 +246,7 @@ def _student_t_nll(y, outputs):
 def _two_outputs(net):
     """net with its last Dense layer replaced by two outputs (log variance, raw nu), starting at nu = DEFAULT_NU."""
     head = next(layer for layer in reversed(net.layers) if isinstance(layer, layers.Dense))
-    raw_nu = float(np.log(np.expm1(DEFAULT_NU - NU_MIN)))
+    raw_nu = float(_raw_nu(DEFAULT_NU))
     out = layers.Dense(2, bias_initializer=tf.keras.initializers.Constant([0.0, raw_nu]))(head.input)
     return models.Model(net.inputs[0], out)
 
@@ -246,7 +255,7 @@ def train_variance_model(build_model_func, X, R, EPOCHS=100, BATCH_SIZE=256, val
     """
     Train G, the network predicting the spread of F's residuals R (in log(1 + z)) on features X: for each object, the
     variance V and the degrees of freedom nu of a Student-t, by its negative log-likelihood (_student_t_nll). G is
-    build_model_func's network with a head of two outputs, (log V, raw nu), nu = NU_MIN + softplus(raw). Returns
+    build_model_func's network with a head of two outputs, (log V, raw nu), 1/nu = XI_MIN + (XI_MAX - XI_MIN) sigmoid(raw). Returns
     (G, history); G's first output is the log variance in log(1 + z).
 
     validation: (X_val, R_val), objects G is not trained on and their residuals: early stopping and learning-rate
@@ -283,7 +292,7 @@ def train_variance_model(build_model_func, X, R, EPOCHS=100, BATCH_SIZE=256, val
 def _scale_nu(outputs, min_scale=1e-3):
     """The p(z) scale (floored at min_scale) and degrees of freedom, from G's outputs (N, 2): (log variance, raw nu)."""
     outputs = np.asarray(outputs, dtype=np.float64)
-    nu = NU_MIN + softplus(outputs[:, 1])
+    nu = 1.0 / (XI_MIN + (XI_MAX - XI_MIN) * expit(outputs[:, 1]))
     return np.maximum(np.sqrt(np.exp(outputs[:, 0]) * (nu - 2.0) / nu), min_scale), nu
 
 

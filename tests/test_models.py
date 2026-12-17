@@ -9,7 +9,9 @@ from znn.data import DEFAULT_FEATURE_CONFIG, catalog_to_XY
 from znn.models import (
     ToRedshift,
     _cross_fit_halves,
-    NU_MIN,
+    XI_MAX,
+    XI_MIN,
+    _raw_nu,
     _features,
     _out_of_fold_location,
     _out_of_fold_scale,
@@ -85,7 +87,7 @@ def test_to_redshift():
 
 def _outputs(variance, nu):
     """G's outputs (log variance, raw nu) for a variance and degrees of freedom."""
-    return np.stack([np.log(variance), np.log(np.expm1(np.asarray(nu) - NU_MIN))], axis=-1).astype(np.float32)
+    return np.stack([np.log(variance), _raw_nu(nu)], axis=-1).astype(np.float32)
 
 
 def test_student_t_nll_is_scipy_logpdf():
@@ -96,6 +98,17 @@ def test_student_t_nll_is_scipy_logpdf():
     ours = [_student_t_nll(tf.constant([ri], tf.float32), tf.constant(_outputs(Vi, nui)[None])).numpy()
             for ri, Vi, nui in zip(r, V, nu)]
     np.testing.assert_allclose(ours, -stats.t.logpdf(r, nu, scale=np.sqrt(V * (nu - 2) / nu)), rtol=1e-4)
+
+
+def test_nu_is_parametrised_by_its_inverse_between_its_bounds():
+    """1/nu = XI_MIN + (XI_MAX - XI_MIN) sigmoid(raw): nu runs from NU_MIN to NU_MAX, Gaussian at the far end."""
+    raw = np.array([-50.0, -2.0, 0.0, 2.0, 50.0], dtype=np.float32)
+    nu = znn.models._nu(tf.constant(raw)).numpy()
+    np.testing.assert_allclose(nu[[0, -1]], [znn.NU_MAX, znn.NU_MIN], rtol=1e-5)
+    assert np.all(np.diff(nu) < 0)  # a larger raw output: heavier tails
+    np.testing.assert_allclose(_raw_nu(nu[1:-1]), raw[1:-1], atol=1e-4)
+    _, nu_back = _scale_nu(np.stack([np.zeros(3), raw[1:-1]], axis=-1))
+    np.testing.assert_allclose(nu_back, nu[1:-1], rtol=1e-5)
 
 
 def test_student_t_nll_minimised_at_true_variance_and_nu():
@@ -297,7 +310,7 @@ def test_out_of_fold_scale_takes_each_object_from_the_half_that_did_not_see_it()
     X = np.random.default_rng(0).normal(size=(n, *shape)).astype(np.float32)
     scale, nu = _out_of_fold_scale((None, G, BRIGHTNESS), X[..., :3], np.full(n, 23.0))
     A, B = _cross_fit_halves(n)
-    np.testing.assert_allclose(nu, NU_MIN + np.log(2.0), rtol=1e-5)  # a raw nu of 0
+    np.testing.assert_allclose(nu, 2.0 / (XI_MIN + XI_MAX), rtol=1e-5)  # a raw nu of 0: 1/nu halfway
     core = np.sqrt((nu[0] - 2.0) / nu[0])  # a variance V splits into a core scale s^2 = V (nu - 2) / nu
     np.testing.assert_allclose(scale[A], 0.3 * core, rtol=1e-5)  # G_B's: G_B was trained on B
     np.testing.assert_allclose(scale[B], 0.1 * core, rtol=1e-5)  # G_A's
