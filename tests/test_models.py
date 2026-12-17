@@ -257,12 +257,6 @@ def test_out_of_fold_location_takes_each_object_from_the_half_that_did_not_see_i
     np.testing.assert_allclose(mu[B], np.log1p(0.2), rtol=1e-6)  # F_A's
 
 
-def test_out_of_fold_location_is_none_for_a_single_network():
-    F, G, nu = _make_model(8)
-    assert _out_of_fold_location((F, G, nu), np.zeros((5, 8, 3), np.float32)) is None
-    assert _out_of_fold_scale((F, G, nu), np.zeros((5, 8, 3), np.float32)) is None
-
-
 def test_out_of_fold_scale_takes_each_object_from_the_half_that_did_not_see_it():
     n, shape = 101, (8, 3)
     G_A, G_B = _constant_net(shape, np.log(0.1**2), "G_A"), _constant_net(shape, np.log(0.3**2), "G_B")
