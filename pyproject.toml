@@ -26,8 +26,8 @@ test = ["pytest", "qp-prob>=1.0.1", "pyarrow"]
 packages = ["znn"]
 
 [tool.setuptools.package-data]
-# pre-trained models shipped with the package (znn.load_pretrained)
-znn = ["pretrained/*.keras"]
+# pre-trained models shipped with the package (znn.load_pretrained), and their brightness scaling (.json)
+znn = ["pretrained/*.keras", "pretrained/*.json"]
 
 [tool.ruff]
 line-length = 120

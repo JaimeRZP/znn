@@ -42,19 +42,19 @@ _CHUNK = 20000  # objects at a time, to bound the memory of the moment integrals
 def pz_ppf(q, mu, scale, nu, zmax=DEFAULT_ZMAX):
     """
     Quantile function of the p(z): the z at quantile level q of a Student-t in y = log(1 + z) with location mu,
-    scale scale and nu degrees of freedom, truncated to z in [0, zmax]. q, mu and scale broadcast against each other
-    (e.g. one quantile level per object). The truncation is applied in the survival function for objects below the
-    middle of the range and in the CDF for those above: for an object far below (above) the range, [0, zmax] is in
+    scale scale and nu degrees of freedom, truncated to z in [0, zmax]. q, mu, scale and nu broadcast against each
+    other (e.g. one quantile level per object). The truncation is applied in the survival function for objects below
+    the middle of the range and in the CDF for those above: for an object far below (above) the range, [0, zmax] is in
     its upper (lower) tail, where the survival function (CDF) is small and stays resolved in float64.
     """
-    q, mu, scale = np.broadcast_arrays(*(np.asarray(a, dtype=float) for a in (q, mu, scale)))
+    q, mu, scale, nu_all = np.broadcast_arrays(*(np.asarray(a, dtype=float) for a in (q, mu, scale, nu)))
     y_lo, y_hi = 0.0, np.log1p(zmax)
     lower = mu < 0.5 * (y_lo + y_hi)
     y = np.empty(q.shape)
-    m, s, p = mu[lower], scale[lower], q[lower]
+    m, s, p, nu = mu[lower], scale[lower], q[lower], nu_all[lower]
     s_lo, s_hi = stats.t.sf(y_lo, nu, m, s), stats.t.sf(y_hi, nu, m, s)
     y[lower] = stats.t.isf(s_lo - p * (s_lo - s_hi), nu, m, s)
-    m, s, p = mu[~lower], scale[~lower], q[~lower]
+    m, s, p, nu = mu[~lower], scale[~lower], q[~lower], nu_all[~lower]
     c_lo, c_hi = stats.t.cdf(y_lo, nu, m, s), stats.t.cdf(y_hi, nu, m, s)
     y[~lower] = stats.t.ppf(c_lo + p * (c_hi - c_lo), nu, m, s)
     return np.clip(np.expm1(y), 0.0, zmax)
@@ -63,26 +63,38 @@ def pz_ppf(q, mu, scale, nu, zmax=DEFAULT_ZMAX):
 def pz_cdf(z, mu, scale, nu, zmax=DEFAULT_ZMAX):
     """
     CDF of the p(z) (see pz_ppf, its inverse): the probability below z of a Student-t in y = log(1 + z) with location
-    mu, scale scale and nu degrees of freedom, truncated to z in [0, zmax]. z, mu and scale broadcast; z outside
+    mu, scale scale and nu degrees of freedom, truncated to z in [0, zmax]. z, mu, scale and nu broadcast; z outside
     [0, zmax] gives 0 or 1. Computed from the survival function or the CDF as in pz_ppf.
     """
-    z, mu, scale = np.broadcast_arrays(*(np.asarray(a, dtype=float) for a in (z, mu, scale)))
+    z, mu, scale, nu_all = np.broadcast_arrays(*(np.asarray(a, dtype=float) for a in (z, mu, scale, nu)))
     y = np.log1p(np.clip(z, 0.0, zmax))
     y_lo, y_hi = 0.0, np.log1p(zmax)
     lower = mu < 0.5 * (y_lo + y_hi)
     out = np.empty(z.shape)
-    m, s = mu[lower], scale[lower]
+    m, s, nu = mu[lower], scale[lower], nu_all[lower]
     s_lo, s_hi = stats.t.sf(y_lo, nu, m, s), stats.t.sf(y_hi, nu, m, s)
     out[lower] = (s_lo - stats.t.sf(y[lower], nu, m, s)) / (s_lo - s_hi)
-    m, s = mu[~lower], scale[~lower]
+    m, s, nu = mu[~lower], scale[~lower], nu_all[~lower]
     c_lo, c_hi = stats.t.cdf(y_lo, nu, m, s), stats.t.cdf(y_hi, nu, m, s)
     out[~lower] = (stats.t.cdf(y[~lower], nu, m, s) - c_lo) / (c_hi - c_lo)
     return np.clip(out, 0.0, 1.0)
 
 
+def _column(nu):
+    """nu as a column against per-object quantile levels: nu itself if it is one number."""
+    nu = np.asarray(nu, dtype=float)
+    return nu if nu.ndim == 0 else nu[:, None]
+
+
 def _ppf(q, mu, scale, nu, zmax):
-    """Quantiles in z, of shape (len(mu), len(q)): pz_ppf at the levels q for every object."""
-    return pz_ppf(np.asarray(q)[None, :], np.asarray(mu)[:, None], np.asarray(scale)[:, None], nu, zmax)
+    """Quantiles in z, of shape (len(mu), len(q)): pz_ppf at the levels q for every object (nu: one, or per object)."""
+    return pz_ppf(np.asarray(q)[None, :], np.asarray(mu)[:, None], np.asarray(scale)[:, None], _column(nu), zmax)
+
+
+def _rows(nu, rows):
+    """nu of the objects rows: nu itself if it is one number."""
+    nu = np.asarray(nu, dtype=float)
+    return nu if nu.ndim == 0 else nu[rows]
 
 
 def _mode(mu, scale, nu, zmax):
@@ -100,7 +112,8 @@ def _mean_std(mu, scale, nu, zmax):
     """Mean and standard deviation in z of the truncated p(z), integrating its quantile function."""
     mean, std = np.empty(mu.size), np.empty(mu.size)
     for i in range(0, mu.size, _CHUNK):
-        z = _ppf(_MOMENT_QUANTS, mu[i : i + _CHUNK], scale[i : i + _CHUNK], nu, zmax)
+        rows = slice(i, i + _CHUNK)
+        z = _ppf(_MOMENT_QUANTS, mu[rows], scale[rows], _rows(nu, rows), zmax)
         m1 = np.trapezoid(z, _MOMENT_QUANTS, axis=1)
         m2 = np.trapezoid(z**2, _MOMENT_QUANTS, axis=1)
         mean[i : i + _CHUNK], std[i : i + _CHUNK] = m1, np.sqrt(np.maximum(m2 - m1**2, 0.0))
@@ -109,8 +122,8 @@ def _mean_std(mu, scale, nu, zmax):
 
 def package_pdfs(mu, scale, nu, ids=None, zmax=DEFAULT_ZMAX, quants=DEFAULT_QUANTS):
     """
-    Package per-object Student-t p(z)s: location mu and scale in log(1 + z), nu degrees of freedom, truncated to
-    [0, zmax] (see the top of this module).
+    Package per-object Student-t p(z)s: location mu and scale in log(1 + z), nu degrees of freedom (one number, or
+    one per object), truncated to [0, zmax] (see the top of this module).
 
     If ``qp`` is installed, returns a ``qp.Ensemble`` (``qp.interp_irregular``, float32) on a per-object grid at the
     quantile levels quants, with ``object_id``, ``zmode``, ``zmean`` and ``zstd`` as ancillary data: the mode, mean
@@ -135,7 +148,8 @@ def package_pdfs(mu, scale, nu, ids=None, zmax=DEFAULT_ZMAX, quants=DEFAULT_QUAN
     quants = np.asarray(quants, dtype=float)
     xvals = np.empty((mu.size, quants.size), dtype=np.float32)
     for i in range(0, mu.size, _CHUNK):
-        xvals[i : i + _CHUNK] = _ppf(quants, mu[i : i + _CHUNK], scale[i : i + _CHUNK], nu, zmax)
+        rows = slice(i, i + _CHUNK)
+        xvals[rows] = _ppf(quants, mu[rows], scale[rows], _rows(nu, rows), zmax)
     for j in range(1, quants.size):  # strictly increasing after the float32 rounding
         xvals[:, j] = np.maximum(xvals[:, j], xvals[:, j - 1] + _MIN_STEP)
     # mean density between consecutive grid points, from the rounded grid, so that the running sum of step x value
