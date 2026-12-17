@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from znn.data import catalog_to_XY
+from znn.data import N_CHANNELS, catalog_to_XY, with_brightness
 
 N_BINS = 8
 CONFIG = {
@@ -173,3 +173,24 @@ def test_overlapping_filters_share_their_bin(tmp_path):
     X, _ = catalog_to_XY(df, bands, "i", CONFIG)
     np.testing.assert_allclose(X[0, :, 0], [0, 0, 2.0, 1.5, 0, 0, 0, 0], atol=1e-12)
     np.testing.assert_allclose(X[0, :, 2], [0, 0, 1, 1, 0, 0, 1, 0], atol=1e-12)
+
+
+def test_brightness_channel_is_the_standardised_reference_magnitude(box_catalog, box_bands):
+    config = with_brightness(box_catalog, box_bands, "i", CONFIG)
+    b = config["brightness"]
+    assert b["m0"] == 22.0 and b["m_fill"] == 24.0
+    np.testing.assert_allclose(b["m_scale"], np.std([22.0, 24.0, 21.0, 22.0]))
+    X, _ = catalog_to_XY(box_catalog, box_bands, "i", CONFIG)
+    X_b, _ = catalog_to_XY(box_catalog, box_bands, "i", config)
+    assert X_b.shape == (*X.shape[:2], N_CHANNELS + 1)
+    np.testing.assert_array_equal(X_b[..., :N_CHANNELS], X)  # the other channels are unchanged
+    expected = (box_catalog["mag_i"].to_numpy() - b["m0"]) / b["m_scale"]
+    np.testing.assert_allclose(X_b[..., N_CHANNELS], np.repeat(expected[:, None], N_BINS, axis=1), rtol=1e-6)
+
+
+def test_brightness_channel_fills_a_missing_reference_magnitude_with_the_faintest(box_catalog, box_bands):
+    config = with_brightness(box_catalog, box_bands, "i", CONFIG)
+    b = config["brightness"]
+    faint = box_catalog.assign(mag_i=[22.0, np.nan, 21.0, 22.0])
+    X_b, _ = catalog_to_XY(faint, box_bands, "i", config)
+    np.testing.assert_allclose(X_b[1, :, N_CHANNELS], (b["m_fill"] - b["m0"]) / b["m_scale"], rtol=1e-6)

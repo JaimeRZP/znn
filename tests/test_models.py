@@ -5,21 +5,19 @@ from scipy import stats
 from tensorflow.keras import layers, models
 
 import znn
-from znn.data import DEFAULT_FEATURE_CONFIG, catalog_to_XY
+from znn.data import DEFAULT_FEATURE_CONFIG, N_CHANNELS, catalog_to_XY
 from znn.models import (
     ToRedshift,
     _cross_fit_halves,
     XI_MAX,
     XI_MIN,
     _raw_nu,
-    _features,
     _out_of_fold_location,
     _out_of_fold_scale,
     _scale_nu,
     _student_t_nll,
     _two_outputs,
     build_model,
-    with_brightness,
     load_model_file,
     predict,
     save_model_file,
@@ -28,17 +26,13 @@ from znn.models import (
 qp = pytest.importorskip("qp")
 
 
-BRIGHTNESS = {"m0": 23.0, "m_scale": 1.0, "m_fill": 26.0}
-
-
 def _make_model(n_bins, mean=0.5, std=0.3, seed=0):
-    """An untrained (F, G, brightness) with the layout train_model returns: F ends in ToRedshift, G sees a fourth
-    (brightness) channel and has two outputs."""
+    """An untrained (F, G) with the layout train_model returns: F ends in ToRedshift, G has two outputs."""
     tf.keras.utils.set_random_seed(seed)
     base = build_model(input_shape=(n_bins, 3))
     F = models.Model(base.inputs[0], ToRedshift(mean, std)(base.outputs[0]))
-    G = _two_outputs(build_model(input_shape=(n_bins, 4)))
-    return F, G, dict(BRIGHTNESS)
+    G = _two_outputs(build_model(input_shape=(n_bins, 3)))
+    return F, G
 
 
 # --- network dimensions ------------------------------------------------------------------------------------------
@@ -131,35 +125,28 @@ def test_scale_nu_keeps_the_variance():
     np.testing.assert_allclose(scale**2 * nu / (nu - 2), variance, rtol=1e-4)
 
 
-def test_with_brightness_adds_the_standardised_magnitude_as_a_channel():
-    X = np.random.default_rng(0).normal(size=(3, 8, 3)).astype(np.float32)
-    X_G = with_brightness(X, np.array([22.0, 25.0, np.inf]), BRIGHTNESS)
-    assert X_G.shape == (3, 8, 4) and X_G.dtype == X.dtype
-    np.testing.assert_array_equal(X_G[..., :3], X)
-    np.testing.assert_allclose(X_G[..., 3], [[-1.0] * 8, [2.0] * 8, [3.0] * 8])  # inf: the faintest
-
-
 # --- training ----------------------------------------------------------------------------------------------------
 
 
 def test_train_model_cross_fits_F_and_G(tmp_path, catalog, bands, feature_config):
     """
     F_A and F_B each train on half of the catalogue, with the other half as validation set (their early stopping), and
-    so do G_A and G_B; F is the average of F_A and F_B, G of G_A and G_B.
+    so do G_A and G_B; F is the average of F_A and F_B, G of G_A and G_B. Both read the brightness channel.
     """
+    feature_config = znn.with_brightness(catalog, bands, "i", feature_config)
     tf.keras.utils.set_random_seed(0)
     model, ((h_a, h_b), (h_ga, h_gb)) = znn.train_model(
         build_model, catalog, bands, "i", feature_config, EPOCHS=2, BATCH_SIZE=8, pretraining=None
     )
-    F, G, brightness = model
-    assert set(brightness) == {"m0", "m_scale", "m_fill"}
+    F, G = model
+    assert F.inputs[0].shape[-1] == G.inputs[0].shape[-1] == N_CHANNELS + 1
     n = len(catalog)
     for h, n_fit in ((h_a, n // 2), (h_b, n - n // 2), (h_ga, n // 2), (h_gb, n - n // 2)):
         assert "loss" in h.history and "val_loss" in h.history
         assert h.params["steps"] == int(np.ceil(n_fit / 8))  # in batches of 8
 
-    X, _, m = _features(catalog, bands, "i", feature_config)
-    X_G = with_brightness(X, m, brightness)
+    X, _ = catalog_to_XY(catalog, bands, "i", feature_config)
+    X_G = X
     F_a, F_b = (layer for layer in F.layers if isinstance(layer, models.Model))
     assert isinstance(F_a.layers[-1], ToRedshift) and isinstance(F_b.layers[-1], ToRedshift)
     halves = 0.5 * (F_a.predict(X, verbose=0) + F_b.predict(X, verbose=0))
@@ -170,10 +157,10 @@ def test_train_model_cross_fits_F_and_G(tmp_path, catalog, bands, feature_config
     np.testing.assert_allclose(G.predict(X_G, verbose=0),
                                0.5 * (G_a.predict(X_G, verbose=0) + G_b.predict(X_G, verbose=0)), rtol=1e-5)
     assert np.all(np.isfinite(G.predict(X_G, verbose=0)))
-    # the copula's latents: F_A's, F_B's, G_A's and G_B's (on X with the brightness channel), concatenated
-    np.testing.assert_allclose(znn.latent(model, X, m)[:, :64], znn.models._head_input(F_a, X), rtol=1e-6)
-    np.testing.assert_allclose(znn.latent(model, X, m)[:, 3 * 64:], znn.models._head_input(G_b, X_G), rtol=1e-6)
-    assert znn.latent(model, X, m).shape == (n, 4 * 64)
+    # the copula's latents: F_A's, F_B's, G_A's and G_B's, concatenated
+    np.testing.assert_allclose(znn.latent(model, X)[:, :64], znn.models._head_input(F_a, X), rtol=1e-6)
+    np.testing.assert_allclose(znn.latent(model, X)[:, 3 * 64:], znn.models._head_input(G_b, X_G), rtol=1e-6)
+    assert znn.latent(model, X).shape == (n, 4 * 64)
     save_model_file(tmp_path / "model.pkl", model, bands, "i", feature_config)
     loaded, _ = load_model_file(tmp_path / "model.pkl")
     np.testing.assert_allclose(loaded[0].predict(X, verbose=0), F.predict(X, verbose=0), rtol=1e-6)
@@ -186,20 +173,29 @@ def test_train_model_cross_fits_F_and_G(tmp_path, catalog, bands, feature_config
     outputs[A] = G_b.predict(X_G[A], verbose=0)
     outputs[B] = G_a.predict(X_G[B], verbose=0)
     np.testing.assert_allclose(loaded[1].predict(X_G, verbose=0), G.predict(X_G, verbose=0), rtol=1e-6)
-    assert loaded[2] == brightness
     for mod in (model, loaded):
         np.testing.assert_allclose(_out_of_fold_location(mod, X), expected, rtol=1e-5)
-        for got, want in zip(_out_of_fold_scale(mod, X, m), _scale_nu(outputs)):
+        for got, want in zip(_out_of_fold_scale(mod, X), _scale_nu(outputs)):
             np.testing.assert_allclose(got, want, rtol=1e-5)
 
     # G alone around the cross-fitted F
-    G_alone, _, _ = znn.models._train_variance_model(build_model, X, catalog["redshift"].to_numpy(), m, loaded[0],
-                                                      EPOCHS=1, BATCH_SIZE=8)
+    G_alone, _ = znn.models._train_variance_model(build_model, X, catalog["redshift"].to_numpy(), loaded[0], EPOCHS=1,
+                                                  BATCH_SIZE=8)
     assert np.all(np.isfinite(G_alone.predict(X_G, verbose=0)))
 
     # a trained model as pretraining: F_A and F_B start from its F_A
     tf.keras.utils.set_random_seed(1)
     znn.train_model(build_model, catalog, bands, "i", feature_config, EPOCHS=1, BATCH_SIZE=8, pretraining=model)
+
+
+def test_widened_pretraining_computes_what_it_did():
+    """F started from a pre-training on fewer channels than X has: zero weights on the extra ones."""
+    start = znn.load_pretrained()
+    n_bins = start.inputs[0].shape[1]
+    X = np.random.default_rng(0).normal(size=(16, n_bins, N_CHANNELS + 1)).astype("float32")
+    body = znn.models._widen(start, build_model, X.shape[1:])
+    before = models.Model(start.inputs[0], start.layers[-1].input).predict(X[..., :N_CHANNELS], verbose=0)
+    np.testing.assert_array_equal(body.predict(X, verbose=0), before)
 
 
 def test_train_mean_model_stops_on_the_validation_loss_and_keeps_its_best_epoch(feature_config):
@@ -248,14 +244,14 @@ def test_save_load_roundtrip(tmp_path, catalog, bands, feature_config):
     save_model_file(path, model, bands, "i", feature_config)
     loaded, features = load_model_file(path)
 
-    assert loaded[2] == model[2]  # the brightness scaling
     assert set(features) == {"bands", "ref_band", "config", "filter_curves"}
     assert features["ref_band"] == "i" and features["config"] == feature_config
     assert list(features["filter_curves"]) == list(bands)
 
-    X, _, m = _features(catalog, bands, "i", feature_config)
-    for orig, back, inputs in zip(model[:2], loaded[:2], (X, with_brightness(X, m, model[2]))):
-        np.testing.assert_allclose(back.predict(inputs, verbose=0), orig.predict(inputs, verbose=0), rtol=1e-6)
+    X, _ = catalog_to_XY(catalog, bands, "i", feature_config)
+    assert len(loaded) == 2
+    for orig, back in zip(model, loaded):
+        np.testing.assert_allclose(back.predict(X, verbose=0), orig.predict(X, verbose=0), rtol=1e-6)
     assert isinstance(loaded[0].layers[-1], ToRedshift)
 
 
@@ -303,12 +299,12 @@ def test_out_of_fold_location_takes_each_object_from_the_half_that_did_not_see_i
 
 
 def test_out_of_fold_scale_takes_each_object_from_the_half_that_did_not_see_it():
-    n, shape = 101, (8, 4)  # G sees the brightness channel
+    n, shape = 101, (8, 3)
     G_A, G_B = _constant_net(shape, np.log(0.1**2), "G_A", 2), _constant_net(shape, np.log(0.3**2), "G_B", 2)
     inputs = layers.Input(shape)
     G = models.Model(inputs, layers.Average()([G_B(inputs), G_A(inputs)]))  # found by name, not by order
     X = np.random.default_rng(0).normal(size=(n, *shape)).astype(np.float32)
-    scale, nu = _out_of_fold_scale((None, G, BRIGHTNESS), X[..., :3], np.full(n, 23.0))
+    scale, nu = _out_of_fold_scale((None, G), X)
     A, B = _cross_fit_halves(n)
     np.testing.assert_allclose(nu, 2.0 / (XI_MIN + XI_MAX), rtol=1e-5)  # a raw nu of 0: 1/nu halfway
     core = np.sqrt((nu[0] - 2.0) / nu[0])  # a variance V splits into a core scale s^2 = V (nu - 2) / nu

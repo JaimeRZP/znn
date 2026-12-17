@@ -2,8 +2,8 @@ import numpy as np
 from scipy import stats
 from scipy.optimize import minimize_scalar
 
-from .data import DEFAULT_FEATURE_CONFIG
-from .models import _features, _location_scale, _out_of_fold_location, _out_of_fold_scale, latent
+from .data import DEFAULT_FEATURE_CONFIG, catalog_to_XY
+from .models import _location_scale, _out_of_fold_location, _out_of_fold_scale, latent
 from .qp_output import DEFAULT_ZMAX, _column, _mode, _rows, pz_cdf, pz_ppf
 
 __all__ = ["fit_copula", "sample_redshifts", "DEFAULT_NZ_BINS"]
@@ -141,7 +141,7 @@ def _fit_copula(xi, mu, scale, nu, z_ref, outlier=4.0, bins=DEFAULT_NZ_BINS, zma
 def fit_copula(model, df, bands, ref_band, config=DEFAULT_FEATURE_CONFIG, filter_curves=None, Y=None, outlier=4.0,
                bins=DEFAULT_NZ_BINS, zmax=DEFAULT_ZMAX):
     """
-    Fit the copula of a trained model (F, G, brightness) on its training set: the same labelled catalogue (and
+    Fit the copula of a trained model (F, G) on its training set: the same labelled catalogue (and
     reference redshifts Y) that train_model was given, in the same order (see the top of the module).
 
     df: the catalogue (see znn.io.read_catalog); bands, ref_band, config, filter_curves as for catalog_to_XY (the
@@ -157,13 +157,13 @@ def fit_copula(model, df, bands, ref_band, config=DEFAULT_FEATURE_CONFIG, filter
 
     Returns the copula as a dict (see the top of the module).
     """
-    X, Y_catalog, m = _features(df, bands, ref_band, config, filter_curves)
+    X, Y_catalog = catalog_to_XY(df, bands, ref_band, config, filter_curves=filter_curves)
     z_ref = Y_catalog if Y is None else Y
     if z_ref is None:
         raise ValueError("fit_copula needs reference redshifts: a 'redshift' column in df, or Y")
     z_ref = np.asarray(z_ref, dtype=np.float64)
-    mu, (scale, nu) = _out_of_fold_location(model, X), _out_of_fold_scale(model, X, m)
-    return _fit_copula(latent(model, X, m), mu, scale, nu, z_ref, outlier, bins, zmax)
+    mu, (scale, nu) = _out_of_fold_location(model, X), _out_of_fold_scale(model, X)
+    return _fit_copula(latent(model, X), mu, scale, nu, z_ref, outlier, bins, zmax)
 
 
 def _sample(copula, xi, mu, scale, nu, n_draws, rng, rho=None, chunk=50_000, zmax=DEFAULT_ZMAX):
@@ -201,7 +201,7 @@ def sample_redshifts(
     zmax=DEFAULT_ZMAX,
 ):
     """
-    Joint redshift draws for a catalogue from a trained model (F, G, brightness) and its copula (the dict fit_copula
+    Joint redshift draws for a catalogue from a trained model (F, G) and its copula (the dict fit_copula
     returns): each object's redshift is marginally distributed exactly as its p(z) (the Student-t of predict), and
     objects that are similar in the latent space of F and G (see latent) are correlated (see the top of the module).
     Histogramming one draw of all objects gives one n(z) realization.
@@ -214,6 +214,6 @@ def sample_redshifts(
     Returns an array (n_draws, N) of redshifts, float32, in the order of df.
     """
     rng = np.random.default_rng(rng)
-    X, _, m = _features(df, bands, ref_band, config, filter_curves)
-    mu, scale, nu = _location_scale(model, X, m)
-    return _sample(copula, latent(model, X, m), mu, scale, nu, n_draws, rng, rho, chunk, zmax)
+    X, _ = catalog_to_XY(df, bands, ref_band, config, filter_curves=filter_curves)
+    mu, scale, nu = _location_scale(model, X)
+    return _sample(copula, latent(model, X), mu, scale, nu, n_draws, rng, rho, chunk, zmax)
