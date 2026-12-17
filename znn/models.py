@@ -35,7 +35,7 @@ PRETRAINED_DIR = os.path.join(os.path.dirname(__file__), "pretrained")
 DEFAULT_PRETRAINING = "popcosmos"
 DEFAULT_NU = 5.0  # degrees of freedom of the Student-t G starts from, for every object
 NU_MIN = 2.05  # G's degrees of freedom are above this: the Student-t's variance, which G predicts, stays finite
-NU_MAX = 1000.0  # and below this, Gaussian for any practical purpose (and lgamma stays accurate in float32)
+NU_MAX = 100.0  # and below this, Gaussian for any practical purpose (and lgamma stays accurate in float32)
 # G predicts 1/nu, the tailedness (0 for a Gaussian), in [1/NU_MAX, 1/NU_MIN]: xi = XI_MIN + (XI_MAX - XI_MIN) sigmoid(raw)
 XI_MIN, XI_MAX = 1.0 / NU_MAX, 1.0 / NU_MIN
 
